@@ -1,4 +1,4 @@
-import { type TUI, visibleWidth } from "@earendil-works/pi-tui";
+import { setKeybindings, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
@@ -15,6 +15,7 @@ import { stripAnsi } from "../src/utils/ansi.ts";
 describe("status indicators", () => {
 	afterEach(() => {
 		vi.useRealTimers();
+		setKeybindings(new KeybindingsManager());
 	});
 
 	it("keeps idle status at the same height as standalone status indicators", () => {
@@ -107,5 +108,21 @@ describe("status indicators", () => {
 		vi.advanceTimersByTime(2000);
 
 		expect(requestRender).toHaveBeenCalledTimes(callsBeforeDispose);
+	});
+
+	it("shows the clear binding when the interrupt binding is disabled", () => {
+		initTheme("dark");
+		vi.useFakeTimers();
+		setKeybindings(new KeybindingsManager({ "app.interrupt": [] }));
+		const tui = { requestRender: vi.fn() } as unknown as TUI;
+		const indicator = new RetryStatusIndicator(tui, 1, 3, 1000);
+
+		const rendered = indicator
+			.render(120)
+			.join("\n")
+			.replace(/\u001b\[[0-9;]*m/g, "");
+
+		expect(rendered).toContain("(ctrl+c to cancel)");
+		indicator.dispose();
 	});
 });
