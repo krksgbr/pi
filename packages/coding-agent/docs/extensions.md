@@ -1757,6 +1757,18 @@ Register a command.
 
 If multiple extensions register the same command name, Pi keeps them all and assigns numeric invocation suffixes in load order, for example `/review:1` and `/review:2`.
 
+In interactive mode, `overrideBuiltin: true` claims a built-in slash command name instead of a suffixed one. The extension command then owns the unsuffixed name and its autocomplete entry, so the built-in no longer runs. Exactly one extension may claim a built-in name: when two do, the built-in stays active, both extension commands report a diagnostic, and they keep their suffixed invocation names. Built-in keyboard actions are not redirected in general; the exception is `app.session.resume`, which runs an overridden `/resume` command.
+
+```typescript
+pi.registerCommand("resume", {
+  description: "Resume a repository-related session",
+  overrideBuiltin: true,
+  handler: async (_args, ctx) => {
+    // Show a custom picker, then call ctx.switchSession(...)
+  },
+});
+```
+
 ```typescript
 pi.registerCommand("stats", {
   description: "Show session statistics",
@@ -1818,6 +1830,20 @@ Use `sourceInfo` as the canonical provenance field. Do not infer ownership from 
 
 Built-in interactive commands (like `/model` and `/settings`) are not included here. They are handled only in interactive
 mode and would not execute if sent via `prompt`.
+
+### pi.invokeCommand(name, args?)
+
+Invoke a registered extension command directly, by an invocation name returned from `pi.getCommands()`. The command runs immediately with a fresh `ExtensionCommandContext`; it does not pass through the interactive editor or the user-input queue, so it also works from handlers and non-interactive modes.
+
+```typescript
+pi.on("session_start", async () => {
+  await pi.invokeCommand("initialize-extension", "startup");
+});
+```
+
+Only extension commands are invokable. Prompt templates, skill commands, and built-in interactive commands are not, and an unknown or ambiguous invocation name rejects with an error.
+
+Always await the returned promise. In an event handler, invoke only commands that can complete within that event; a command that waits for the same lifecycle event to finish can deadlock.
 
 ### pi.registerMessageRenderer(customType, renderer)
 

@@ -995,6 +995,13 @@
 - Fixed `codemode.mode: "only"` listing `read`, `bash`, `edit`, and `write` in the system prompt's tool list although requests only declare `codemode` ([#10192](https://github.com/earendil-works/pi/issues/10192)).
 - Fixed codemode scripts calling the wrong MCP tool when two tool names differ only in `-` and `_`, such as `read-file` and `read_file`. Like in Codex, MCP tool and namespace names now replace `-` with `_` (`mcp__my-server__x` is now `mcp__my_server__x`), colliding tools of a server all get a hash suffix, and server names that differ only in `-` and `_` are rejected ([#10239](https://github.com/earendil-works/pi/issues/10239)).
 
+## [Unreleased]
+
+### Added
+
+- Added explicit `overrideBuiltin` support for extension commands in interactive mode, including `/resume` keyboard-action routing.
+- Added `pi.invokeCommand()` for direct extension-command invocation with a fresh command context.
+
 ## [0.99.1] - 2026-09-29
 
 ### New Features
