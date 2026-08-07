@@ -2063,7 +2063,12 @@ export class AgentSession {
 		}
 
 		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
-		const result = await this._extensionRunner.emitBeforeAgentStart(trigger, this._currentBaseSystemPromptOptions());
+		const result = await this._extensionRunner.emitBeforeAgentStart(
+			trigger,
+			this._currentBaseSystemPromptOptions(),
+			this._resourceLoader.isSkillsDisabled?.() ?? false,
+			this._resourceLoader.isContextFilesDisabled?.() ?? false,
+		);
 		// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
 		// which updates the live loadout instead. An explicit edit wins; otherwise the live
 		// loadout is authoritative, so a setActiveTools() call is not undone here.
@@ -3532,6 +3537,7 @@ export class AgentSession {
 		const { skillPaths, promptPaths, themePaths } = await this._extensionRunner.emitResourcesDiscover(
 			this._cwd,
 			reason,
+			this._resourceLoader.isSkillsDisabled?.() ?? false,
 		);
 
 		if (skillPaths.length === 0 && promptPaths.length === 0 && themePaths.length === 0) {

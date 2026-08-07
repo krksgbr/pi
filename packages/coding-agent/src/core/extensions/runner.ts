@@ -1461,6 +1461,8 @@ export class ExtensionRunner {
 	async emitBeforeAgentStart(
 		trigger: BeforeAgentStartTrigger,
 		systemPromptOptions: BuildSystemPromptOptions,
+		noSkills = false,
+		noContextFiles = false,
 	): Promise<BeforeAgentStartCombinedResult> {
 		const currentOptions = normalizeBuildSystemPromptOptions(systemPromptOptions);
 		const renderCurrentSystemPrompt = (): string => buildSystemPrompt(currentOptions);
@@ -1484,6 +1486,8 @@ export class ExtensionRunner {
 							return renderCurrentSystemPrompt();
 						},
 						systemPromptOptions: currentOptions,
+						noSkills,
+						noContextFiles,
 					};
 					const handlerResult = await handler(event, ctx);
 
@@ -1513,6 +1517,7 @@ export class ExtensionRunner {
 	async emitResourcesDiscover(
 		cwd: string,
 		reason: ResourcesDiscoverEvent["reason"],
+		noSkills = false,
 	): Promise<{
 		skillPaths: Array<{ path: string; extensionPath: string }>;
 		promptPaths: Array<{ path: string; extensionPath: string }>;
@@ -1526,7 +1531,12 @@ export class ExtensionRunner {
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "resources_discover")) {
 			for (const handler of handlers) {
 				try {
-					const event: ResourcesDiscoverEvent = { type: "resources_discover", cwd, reason };
+					const event: ResourcesDiscoverEvent = {
+						type: "resources_discover",
+						cwd,
+						reason,
+						noSkills,
+					};
 					const handlerResult = await handler(event, ctx);
 					const result = handlerResult as ResourcesDiscoverResult | undefined;
 

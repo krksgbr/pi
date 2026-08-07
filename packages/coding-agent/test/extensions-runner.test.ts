@@ -1135,6 +1135,30 @@ describe("ExtensionRunner", () => {
 			expect(result.entries).toMatchObject([{ type: "custom", customType: "kept" }]);
 			expect(errors).toEqual(["boundary failed"]);
 		});
+
+		it("passes resource loading disablement flags to handlers", async () => {
+			const extCode = `
+				export default function(pi) {
+					pi.on("before_agent_start", async (event) => ({
+						systemPrompt: String(event.noSkills) + ":" + String(event.noContextFiles),
+					}));
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "before-agent-start-flags.ts"), extCode);
+
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			runner.bindCore(extensionActions, extensionContextActions);
+
+			const chained = await runner.emitBeforeAgentStart(
+				{ messageType: "user", prompt: "hello" },
+				{ cwd: tempDir },
+				true,
+				false,
+			);
+
+			expect(chained.systemPromptOptions.forceSystemPrompt).toBe("true:false");
+		});
 	});
 
 	describe("tool_result chaining", () => {

@@ -772,6 +772,8 @@ export interface ResourcesDiscoverEvent {
 	type: "resources_discover";
 	cwd: string;
 	reason: "startup" | "reload";
+	/** Whether skill discovery and loading were disabled with --no-skills. */
+	noSkills: boolean;
 }
 
 /** Result from resources_discover event handler */
@@ -984,6 +986,10 @@ interface BeforeAgentStartEventBase {
 	readonly systemPrompt: string;
 	/** Mutable prompt sections. Later handlers observe mutations made by earlier handlers. */
 	systemPromptOptions: NormalizedBuildSystemPromptOptions;
+	/** Whether skills were disabled with --no-skills. */
+	noSkills: boolean;
+	/** Whether context files were disabled with --no-context-files. */
+	noContextFiles: boolean;
 }
 
 /** A run started by a submitted prompt, RPC prompt, or `pi.sendUserMessage()`. */
