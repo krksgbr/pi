@@ -3015,7 +3015,8 @@ ctx.ui.setTitle("pi - my-project");
 ctx.ui.setEditorText("Prefill text");
 const current = ctx.ui.getEditorText();
 
-// Paste into editor (triggers paste handling, including collapse for large content)
+// Paste at the active editor cursor without submitting or routing text through a modal
+// custom editor's keyboard handlers (triggers paste handling, including collapse for large content)
 ctx.ui.pasteToEditor("pasted content");
 
 // Stack custom autocomplete behavior on top of the built-in provider

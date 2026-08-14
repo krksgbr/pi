@@ -1002,6 +1002,10 @@
 - Added explicit `overrideBuiltin` support for extension commands in interactive mode, including `/resume` keyboard-action routing.
 - Added `pi.invokeCommand()` for direct extension-command invocation with a fresh command context.
 
+### Fixed
+
+- Fixed `ctx.ui.pasteToEditor()` so programmatic insertion works with modal custom editors without routing text through their keyboard input handlers.
+
 ## [0.99.1] - 2026-09-29
 
 ### New Features
