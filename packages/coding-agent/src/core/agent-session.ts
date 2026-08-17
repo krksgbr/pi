@@ -34,6 +34,7 @@ import {
 } from "@earendil-works/pi-agent-core";
 import { contentText, getCurrentSystemMessage, getCurrentTools, retryDelayMs } from "@earendil-works/pi-ai";
 import type {
+	Api,
 	AssistantMessage,
 	AuthResult,
 	ImageContent,
@@ -118,6 +119,7 @@ import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extens
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
+import { findExactModelReferenceMatch } from "./model-resolver.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
@@ -627,6 +629,21 @@ export class AgentSession {
 			);
 		}
 		throw new Error(formatNoApiKeyFoundMessage(model.provider));
+	}
+
+	private _getSummarizationModel(): Model<Api> {
+		const configuredModel = this.settingsManager.getSummarizationSettings().model;
+		if (configuredModel) {
+			const model = findExactModelReferenceMatch(configuredModel, [...this._modelRuntime.getModels()]);
+			if (!model) {
+				throw new Error(`Configured summarization model "${configuredModel}" was not found.`);
+			}
+			return model;
+		}
+
+		const model = this.model;
+		if (!model) throw new Error(formatNoModelSelectedMessage());
+		return model;
 	}
 
 	private async _getSummarizationRequestAuth(
@@ -2983,7 +3000,8 @@ export class AgentSession {
 			request.headers,
 			customInstructions,
 			signal,
-			request.thinkingLevel,
+			// A configured summarization thinking level overrides the request's routed level.
+			this.settingsManager.getSummarizationSettings().thinkingLevel ?? request.thinkingLevel,
 			this.agent.streamFunction,
 			request.env,
 			this.settingsManager.getRetrySettings(),
@@ -3079,7 +3097,7 @@ export class AgentSession {
 				// Shared default summary generator, also used by automatic compaction.
 				const result = await this._runDefaultCompaction(
 					preparation,
-					model,
+					this._getSummarizationModel(),
 					customInstructions,
 					this._compactionAbortController.signal,
 					"manual",
@@ -3408,7 +3426,7 @@ export class AgentSession {
 				// Shared default summary generator, also used by manual compaction.
 				const compactResult = await this._runDefaultCompaction(
 					preparation,
-					model,
+					this._getSummarizationModel(),
 					undefined,
 					abortController.signal,
 					reason,
@@ -4245,8 +4263,9 @@ export class AgentSession {
 			return { cancelled: false };
 		}
 
-		// Model required for summarization
-		if (options.summarize && !this.model) {
+		// A configured summarization model can be used even when the active model is unavailable.
+		const summarizationSettings = this.settingsManager.getSummarizationSettings();
+		if (options.summarize && !this.model && !summarizationSettings.model) {
 			throw new Error("No model available for summarization");
 		}
 
@@ -4319,11 +4338,12 @@ export class AgentSession {
 				const signal = abortController.signal;
 				const branchSummarySettings = this.settingsManager.getBranchSummarySettings();
 				const result = await generateBranchSummary(entriesToSummarize, {
-					...(await this._getSummarizationRequestAuth(this.model!, signal)),
+					...(await this._getSummarizationRequestAuth(this._getSummarizationModel(), signal)),
 					signal,
 					customInstructions,
 					replaceInstructions,
 					reserveTokens: branchSummarySettings.reserveTokens,
+					thinkingLevel: summarizationSettings.thinkingLevel,
 					streamFn: this.agent.streamFunction,
 					retry: this.settingsManager.getRetrySettings(),
 					callbacks: this._summarizationRetryCallbacks({ source: "branchSummary" }),

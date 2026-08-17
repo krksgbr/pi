@@ -41,6 +41,11 @@ const BranchSummarySettingsSchema = Type.Object({
 	),
 });
 
+const SummarizationSettingsSchema = Type.Object({
+	model: Type.Optional(Type.String({ description: "Provider/model reference for summarization." })),
+	thinkingLevel: Type.Optional(ModelThinkingLevelSchema),
+});
+
 const ProviderRetrySettingsSchema = Type.Object({
 	timeoutMs: Type.Optional(Type.Number({ description: "SDK or provider request timeout in milliseconds." })),
 	maxRetries: Type.Optional(Type.Number({ description: "SDK or provider retry attempts." })),
@@ -276,6 +281,7 @@ export const SettingsSchema = Type.Object(
 		theme: Type.Optional(Type.String()),
 		compaction: Type.Optional(CompactionSettingsSchema),
 		branchSummary: Type.Optional(BranchSummarySettingsSchema),
+		summarization: Type.Optional(SummarizationSettingsSchema),
 		retry: Type.Optional(RetrySettingsSchema),
 		hideThinkingBlock: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.hideThinkingBlock })),
 		externalEditor: Type.Optional(
@@ -495,6 +501,7 @@ type SettingsInput = Static<typeof SettingsSchema>;
 export interface CompactionModelOverride extends Static<typeof CompactionModelOverrideSchema> {}
 export interface CompactionSettings extends Static<typeof CompactionSettingsSchema> {}
 export interface BranchSummarySettings extends Static<typeof BranchSummarySettingsSchema> {}
+export interface SummarizationSettings extends Static<typeof SummarizationSettingsSchema> {}
 export interface ProviderRetrySettings extends Static<typeof ProviderRetrySettingsSchema> {}
 export interface RetrySettings extends Omit<Static<typeof RetrySettingsSchema>, "maxDelayMs"> {}
 export interface TerminalSettings extends Static<typeof TerminalSettingsSchema> {}

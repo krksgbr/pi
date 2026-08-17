@@ -21,6 +21,7 @@ import type {
 	QuietStartup,
 	SessionShareDestination,
 	Settings,
+	SummarizationSettings,
 	ThinkingBudgetsSettings,
 	TransportSetting,
 	TuiMode,
@@ -46,6 +47,7 @@ export type {
 	RetrySettings,
 	SessionShareDestination,
 	Settings,
+	SummarizationSettings,
 	TerminalSettings,
 	ThinkingBudgetsSettings,
 	TransportSetting,
@@ -923,6 +925,10 @@ export class SettingsManager {
 			reserveTokens: this.settings.branchSummary?.reserveTokens ?? SETTINGS_DEFAULTS.branchSummary.reserveTokens,
 			skipPrompt: this.settings.branchSummary?.skipPrompt ?? SETTINGS_DEFAULTS.branchSummary.skipPrompt,
 		};
+	}
+
+	getSummarizationSettings(): SummarizationSettings {
+		return { ...this.settings.summarization };
 	}
 
 	getBranchSummarySkipPrompt(): boolean {
