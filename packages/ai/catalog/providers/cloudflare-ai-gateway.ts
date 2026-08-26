@@ -6,6 +6,7 @@ import {
 import type { Model } from "../../src/types.ts";
 import { type ChatModel, defineProvider, mergeCompat, modelsDevModels } from "../define.ts";
 import { enableOpenAiGrammarTools, OPENAI_STANDARD_COSTS, withOpenAiLongContextPricing } from "../families/openai.ts";
+import { modelsDevChatModels } from "../sources/models-dev.ts";
 
 /** models.dev lists gateway models as `<upstream>/<id>`; route each upstream to its passthrough. */
 function routeGatewayModel(model: ChatModel): ChatModel | undefined {
@@ -56,12 +57,20 @@ export default defineProvider({
 		// but models.dev may omit or intermittently drop those `workers-ai/*` entries
 		// from the AI Gateway catalog. Mirror the Workers AI catalog under the documented
 		// prefix so the gateway keeps its OpenAI-compatible models stable.
-		const ids = new Set(models.map((model) => model.id));
+		//
+		// Explicit gateway metadata wins over the mirror, including a `workers-ai/` route the
+		// gateway lists without tool support: that route is deliberately not mirrored back from
+		// the Workers AI catalog, which would claim tool support the gateway does not offer.
+		const explicitWorkerRoutes = new Set(
+			modelsDevChatModels(ctx.sources.modelsDev, "cloudflare-ai-gateway")
+				.filter((source) => source.id.startsWith("workers-ai/"))
+				.map((source) => source.id),
+		);
 		const mirrored = modelsDevModels(ctx, "cloudflare-workers-ai", {
 			api: "openai-completions",
 			baseUrl: CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL,
 			compat: { sendSessionAffinityHeaders: true },
-			include: (source) => !ids.has(`workers-ai/${source.id}`),
+			include: (source) => !explicitWorkerRoutes.has(`workers-ai/${source.id}`),
 			map: (model) => ({ ...model, id: `workers-ai/${model.id}` }),
 		});
 		return [...models, ...mirrored];
