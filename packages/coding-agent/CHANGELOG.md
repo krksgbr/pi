@@ -1006,6 +1006,7 @@
 ### Fixed
 
 - Fixed `ctx.ui.pasteToEditor()` so programmatic insertion works with modal custom editors without routing text through their keyboard input handlers.
+- Updated Gondolin's transitive Undici dependency to 6.29.0 for its request, retry-response, and cookie validation security fixes.
 
 ## [0.99.1] - 2026-09-29
 
