@@ -195,6 +195,9 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		setActiveTools: notInitialized,
 		// registerTool() is valid during extension load; refresh is only needed post-bind.
 		refreshTools: () => {},
+		reserveToolExecution: notInitialized,
+		releaseToolExecution: notInitialized,
+		dispatchTool: () => Promise.reject(new Error("Extension runtime not initialized")),
 		getCommands: notInitialized,
 		invokeCommand: () => Promise.reject(new Error("Extension runtime not initialized")),
 		setModel: () => Promise.reject(new Error("Extension runtime not initialized")),
@@ -478,6 +481,20 @@ function createExtensionAPI(
 		setActiveTools(toolNames: string[]): void {
 			assertActive();
 			runtime.setActiveTools(toolNames);
+		},
+
+		reserveToolExecution(key: string, token: string): boolean {
+			assertActive();
+			return runtime.reserveToolExecution(key, token);
+		},
+
+		releaseToolExecution(key: string, token: string): void {
+			runtime.releaseToolExecution(key, token);
+		},
+
+		dispatchTool(call, options) {
+			assertActive();
+			return runtime.dispatchTool(call, options);
 		},
 
 		getCommands() {

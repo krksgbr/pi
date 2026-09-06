@@ -93,6 +93,12 @@ describe("ExtensionRunner", () => {
 		getSettings: () => ({}),
 		setActiveTools: () => {},
 		refreshTools: () => {},
+		reserveToolExecution: () => false,
+		releaseToolExecution: () => {},
+		dispatchTool: async () => ({
+			result: { content: [], details: undefined },
+			isError: false,
+		}),
 		getCommands: () => [],
 		invokeCommand: async () => {},
 		setModel: async () => false,

@@ -443,6 +443,9 @@ export class ExtensionRunner {
 		this.runtime.getSettings = actions.getSettings;
 		this.runtime.setActiveTools = actions.setActiveTools;
 		this.runtime.refreshTools = actions.refreshTools;
+		this.runtime.reserveToolExecution = actions.reserveToolExecution;
+		this.runtime.releaseToolExecution = actions.releaseToolExecution;
+		this.runtime.dispatchTool = actions.dispatchTool;
 		this.runtime.getCommands = actions.getCommands;
 		this.runtime.invokeCommand = actions.invokeCommand;
 		this.runtime.setModel = actions.setModel;
@@ -742,7 +745,7 @@ export class ExtensionRunner {
 		}
 	}
 
-	private assertActive(): void {
+	assertActive(): void {
 		if (this.staleMessage) {
 			throw new Error(this.staleMessage);
 		}

@@ -49,6 +49,12 @@ export {
 	serializeConversation,
 	shouldCompact,
 } from "./core/compaction/index.ts";
+export {
+	type DirectToolCall,
+	type DirectToolDispatchOptions,
+	type DirectToolDispatchResult,
+	DirectToolExecutionReservations,
+} from "./core/direct-tool-execution.ts";
 export { createEventBus, type EventBus, type EventBusController } from "./core/event-bus.ts";
 // Extension system
 export type {

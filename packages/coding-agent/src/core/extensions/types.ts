@@ -60,6 +60,7 @@ import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import type { BashResult } from "../bash-executor.ts";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
 import type { CompactionPreparation, CompactionResult } from "../compaction/index.ts";
+import type { DirectToolCall, DirectToolDispatchOptions, DirectToolDispatchResult } from "../direct-tool-execution.ts";
 import type { EventBus } from "../event-bus.ts";
 import type { ExecOptions, ExecResult } from "../exec.ts";
 import type { ReadonlyFooterDataProvider } from "../footer-data-provider.ts";
@@ -1886,6 +1887,15 @@ export interface ExtensionAPI {
 	/** Invoke a registered extension command by its current invocation name. */
 	invokeCommand(name: string, args?: string): Promise<void>;
 
+	/** Reserve a process-owned physical execution key for a direct tool call. */
+	reserveToolExecution(key: string, token: string): boolean;
+
+	/** Release a matching reservation that has not been dispatched. */
+	releaseToolExecution(key: string, token: string): void;
+
+	/** Dispatch a registered tool without creating an agent turn or session message. */
+	dispatchTool(call: DirectToolCall, options: DirectToolDispatchOptions): Promise<DirectToolDispatchResult>;
+
 	// =========================================================================
 	// Model and Thinking Level
 	// =========================================================================
@@ -2204,6 +2214,13 @@ export type SetActiveToolsHandler = (toolNames: string[]) => void;
 
 export type RefreshToolsHandler = () => void;
 
+export type ReserveToolExecutionHandler = (key: string, token: string) => boolean;
+export type ReleaseToolExecutionHandler = (key: string, token: string) => void;
+export type DispatchToolHandler = (
+	call: DirectToolCall,
+	options: DirectToolDispatchOptions,
+) => Promise<DirectToolDispatchResult>;
+
 export type SetModelHandler = (model: Model<any>) => Promise<boolean>;
 
 export type GetThinkingLevelHandler = () => ThinkingLevel;
@@ -2271,6 +2288,9 @@ export interface ExtensionActions {
 	getSettings: GetSettingsHandler;
 	setActiveTools: SetActiveToolsHandler;
 	refreshTools: RefreshToolsHandler;
+	reserveToolExecution: ReserveToolExecutionHandler;
+	releaseToolExecution: ReleaseToolExecutionHandler;
+	dispatchTool: DispatchToolHandler;
 	getCommands: GetCommandsHandler;
 	invokeCommand: InvokeCommandHandler;
 	setModel: SetModelHandler;

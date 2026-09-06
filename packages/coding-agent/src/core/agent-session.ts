@@ -25,6 +25,7 @@ import {
 	type AgentState,
 	type AgentTool,
 	type AgentToolCallOutcome,
+	type AgentToolResult,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
 	type PrepareNextTurnContext,
@@ -32,7 +33,13 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import { contentText, getCurrentSystemMessage, getCurrentTools, retryDelayMs } from "@earendil-works/pi-ai";
+import {
+	contentText,
+	getCurrentSystemMessage,
+	getCurrentTools,
+	retryDelayMs,
+	validateToolArguments,
+} from "@earendil-works/pi-ai";
 import type {
 	Api,
 	AssistantMessage,
@@ -81,6 +88,12 @@ import {
 	shouldCompact,
 } from "./compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
+import {
+	type DirectToolCall,
+	type DirectToolDispatchOptions,
+	type DirectToolDispatchResult,
+	directToolExecutionReservations,
+} from "./direct-tool-execution.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
 import {
@@ -998,6 +1011,150 @@ export class AgentSession {
 			if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
 			return undefined;
 		};
+	}
+
+	private async _dispatchTool(
+		call: DirectToolCall,
+		options: DirectToolDispatchOptions,
+		runner: ExtensionRunner,
+	): Promise<DirectToolDispatchResult> {
+		const assertAuthority = () => {
+			runner.assertActive();
+			if (this._extensionRunner !== runner || this.sessionId !== options.sessionId) {
+				throw new Error("Direct tool dispatch belongs to a stale session or extension runtime.");
+			}
+		};
+		const errorResult = (message: string): DirectToolDispatchResult => ({
+			result: { content: [{ type: "text", text: message }], details: undefined },
+			isError: true,
+		});
+
+		return directToolExecutionReservations.dispatch(options.executionKey, options.toolCallId, async () => {
+			assertAuthority();
+			const tool = this._toolRegistry.get(call.tool);
+			if (!tool) return errorResult(`Tool ${call.tool} not found`);
+
+			let args: Record<string, unknown>;
+			try {
+				args = (tool.prepareArguments ? tool.prepareArguments(call.arguments) : call.arguments) as Record<
+					string,
+					unknown
+				>;
+				args = validateToolArguments(tool, {
+					type: "toolCall",
+					id: options.toolCallId,
+					name: call.tool,
+					arguments: args,
+				});
+			} catch (error) {
+				return errorResult(error instanceof Error ? error.message : String(error));
+			}
+
+			if (runner.hasHandlers("tool_call")) {
+				const beforeResult = await runner.emitToolCall({
+					type: "tool_call",
+					toolName: call.tool,
+					toolCallId: options.toolCallId,
+					input: args,
+				});
+				assertAuthority();
+				if (beforeResult?.block) {
+					const blocked = errorResult(beforeResult.reason || "Tool execution was blocked");
+					if (beforeResult.terminate) blocked.result.terminate = true;
+					return blocked;
+				}
+			}
+
+			assertAuthority();
+			if (options.signal?.aborted) return errorResult("Operation aborted");
+			await runner.emit({
+				type: "tool_execution_start",
+				toolCallId: options.toolCallId,
+				toolName: call.tool,
+				args,
+			});
+			assertAuthority();
+
+			const pendingUpdateEvents = new Set<Promise<void>>();
+			let acceptingUpdates = true;
+			let result: AgentToolResult<unknown>;
+			let isError = false;
+			try {
+				result = await tool.execute(options.toolCallId, args, options.signal, (partialResult) => {
+					if (!acceptingUpdates) return;
+					try {
+						assertAuthority();
+					} catch {
+						acceptingUpdates = false;
+						return;
+					}
+					const updateEvent = runner
+						.emit({
+							type: "tool_execution_update",
+							toolCallId: options.toolCallId,
+							toolName: call.tool,
+							args,
+							partialResult,
+						})
+						.catch((error: unknown) => {
+							runner.emitError({
+								extensionPath: "<direct-tool-dispatch>",
+								event: "tool_execution_update",
+								error: error instanceof Error ? error.message : String(error),
+							});
+						})
+						.finally(() => pendingUpdateEvents.delete(updateEvent));
+					pendingUpdateEvents.add(updateEvent);
+				});
+			} catch (error) {
+				result = errorResult(error instanceof Error ? error.message : String(error)).result;
+				isError = true;
+			} finally {
+				acceptingUpdates = false;
+			}
+			await Promise.allSettled([...pendingUpdateEvents]);
+			assertAuthority();
+
+			if (runner.hasHandlers("tool_result")) {
+				const hookResult = await runner.emitToolResult({
+					type: "tool_result",
+					toolName: call.tool,
+					toolCallId: options.toolCallId,
+					input: args,
+					content: result.content,
+					details: result.details,
+					isError,
+					usage: result.usage,
+				});
+				assertAuthority();
+				if (hookResult) {
+					result = {
+						...result,
+						content: hookResult.content ?? result.content,
+						details: hookResult.details ?? result.details,
+						usage: hookResult.usage ?? result.usage,
+					};
+					isError = hookResult.isError ?? isError;
+				}
+			}
+
+			result = {
+				...result,
+				content: await normalizeToolResultImages(result.content ?? [], {
+					autoResizeImages: this.settingsManager.getImageAutoResize(),
+				}),
+			};
+			assertAuthority();
+			await runner.emit({
+				type: "tool_execution_end",
+				toolCallId: options.toolCallId,
+				toolName: call.tool,
+				result,
+				isError,
+			});
+			assertAuthority();
+			return { result, isError };
+		});
 	}
 
 	private _installAgentNextTurnRefresh(): void {
@@ -3695,6 +3852,12 @@ export class AgentSession {
 				getSettings: () => this.settingsManager.getSettings(),
 				setActiveTools: (toolNames) => this.setActiveToolsByName(toolNames),
 				refreshTools: () => this._refreshToolRegistry(),
+				reserveToolExecution: (key, token) => {
+					runner.assertActive();
+					return directToolExecutionReservations.reserve(key, token);
+				},
+				releaseToolExecution: (key, token) => directToolExecutionReservations.release(key, token),
+				dispatchTool: (call, options) => this._dispatchTool(call, options, runner),
 				getCommands,
 				invokeCommand: (name, args) => runner.invokeCommand(name, args),
 				setModel: async (model) => {
