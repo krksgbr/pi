@@ -286,4 +286,10 @@ describe("getSupportedThinkingLevels", () => {
 		expect(getSupportedThinkingLevels(model!)).toContain("max");
 		expect(getSupportedThinkingLevels(model!)).not.toContain("off");
 	});
+
+	it("excludes unsupported off and minimal effort for Google Gemini 3.8 Flash", () => {
+		const model = getModel("google", "gemini-3.8-flash");
+		expect(model).toBeDefined();
+		expect(getSupportedThinkingLevels(model!)).toEqual(["low", "medium", "high"]);
+	});
 });
