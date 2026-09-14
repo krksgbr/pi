@@ -69,6 +69,8 @@ A steering message enters after the current assistant turn and its tool calls. A
 
 `abort()` stops the active operation and waits for the session to become idle. `waitForIdle()` waits without aborting it.
 
+`submitCustomMessage(message, options?)` accepts the same custom-message payload and delivery options as `sendCustomMessage()`, but resolves when the native input path accepts the message, without waiting for model execution. A triggering idle submission validates model/auth prerequisites and rejects during standalone compaction or after disposal. Execution failures after acceptance use normal session events; acceptance does not guarantee a reply or persistence across a crash.
+
 ## Subscribing to events
 
 Subscribe before prompting when the host needs streamed output:

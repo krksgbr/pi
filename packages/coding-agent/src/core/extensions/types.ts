@@ -1819,6 +1819,12 @@ export interface ExtensionAPI {
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): void;
 
+	/** Resolve on native input admission, without awaiting the triggered execution. */
+	submitMessage<T = unknown>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
+		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+	): Promise<void>;
+
 	/**
 	 * Send a user message to the agent. Always triggers a turn.
 	 * When the agent is streaming, use deliverAs to specify how to queue the message.
@@ -2277,6 +2283,7 @@ export interface ExtensionRuntimeState {
  */
 export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
+	submitMessage: ExtensionAPI["submitMessage"];
 	sendUserMessage: SendUserMessageHandler;
 	appendEntry: AppendEntryHandler;
 	appendUsage: AppendUsageHandler;

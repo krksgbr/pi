@@ -2436,7 +2436,7 @@ export class AgentSession {
 				await this._queuePrompt(prepared.text, prepared.images, options);
 				return;
 			}
-			await this._validateModelAndAuth();
+			await this._validateModelAuth();
 		} finally {
 			this._promptPreflightCount--;
 		}
@@ -2485,28 +2485,6 @@ export class AgentSession {
 		}
 
 		return { text: expandedText, images: currentImages };
-	}
-
-	/** Throw when no model is selected or its provider has no usable auth. */
-	private async _validateModelAndAuth(): Promise<void> {
-		if (!this.model) {
-			throw new Error(formatNoModelSelectedMessage());
-		}
-
-		const hasConfiguredAuth =
-			this._modelRuntime.hasConfiguredAuth(this.model.provider) ||
-			(await this._modelRuntime.checkAuth(this.model.provider)) !== undefined;
-		if (!hasConfiguredAuth) {
-			const isOAuth = this._modelRuntime.isUsingOAuth(this.model.provider);
-			if (isOAuth) {
-				throw new Error(
-					`Authentication failed for "${this.model.provider}". ` +
-						`Credentials may have expired or network is unavailable. ` +
-						`Run '/login ${this.model.provider}' to re-authenticate.`,
-				);
-			}
-			throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
-		}
 	}
 
 	/** Queue an expanded prompt into the active run by its streamingBehavior; throws without one. */
@@ -2710,6 +2688,61 @@ export class AgentSession {
 		}
 	}
 
+	private async _validateModelAuth(): Promise<void> {
+		const model = this.model;
+		if (!model) throw new Error(formatNoModelSelectedMessage());
+		const hasConfiguredAuth =
+			this._modelRuntime.hasConfiguredAuth(model.provider) ||
+			(await this._modelRuntime.checkAuth(model.provider)) !== undefined;
+		if (hasConfiguredAuth) return;
+		if (this._modelRuntime.isUsingOAuth(model.provider)) {
+			throw new Error(
+				`Authentication failed for "${model.provider}". ` +
+					`Credentials may have expired or network is unavailable. ` +
+					`Run '/login ${model.provider}' to re-authenticate.`,
+			);
+		}
+		throw new Error(formatNoApiKeyFoundMessage(model.provider));
+	}
+
+	/**
+	 * Acknowledge native custom-message admission without waiting for execution.
+	 * Submission failures reject here; failures after admission use normal session events.
+	 */
+	async submitCustomMessage<T = unknown>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
+		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+	): Promise<void> {
+		const triggersRun = options?.triggerTurn === true && options.deliverAs !== "nextTurn";
+		const assertAvailable = () => {
+			this._extensionRunner.assertActive();
+			if (triggersRun && !this.isStreaming && this.isCompacting) {
+				throw new Error("Cannot submit a triggering message while compaction is in progress.");
+			}
+		};
+		assertAvailable();
+		if (triggersRun) {
+			// Authentication can yield. Recheck authority, maintenance and the selected
+			// model before committing; concurrent submissions use the native queue.
+			while (!this.isStreaming) {
+				const model = this.model;
+				await this._validateModelAuth();
+				assertAvailable();
+				if (this.model === model) break;
+			}
+		}
+		const execution = this._routeCustomMessage(message, options);
+		if (execution) {
+			void execution.catch((error) => {
+				this._extensionRunner.emitError({
+					extensionPath: "<runtime>",
+					event: "submit_message_execution",
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+		}
+	}
+
 	/**
 	 * Send a custom message to the session. Creates a CustomMessageEntry.
 	 *
@@ -2727,6 +2760,14 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
+		await this._routeCustomMessage(message, options);
+	}
+
+	/** Native admission is synchronous; only a newly started execution returns a promise. */
+	private _routeCustomMessage<T>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
+		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+	): Promise<void> | undefined {
 		const appMessage = {
 			role: "custom" as const,
 			customType: message.customType,
@@ -2749,7 +2790,7 @@ export class AgentSession {
 				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
 				return;
 			}
-			await this._startRun({ messageType: "custom", message: appMessage });
+			return this._startRun({ messageType: "custom", message: appMessage });
 		} else if (this.isStreaming) {
 			// Appending now would put the message between an assistant tool call and its
 			// result, which providers that validate message order reject on replay. Defer
@@ -2759,6 +2800,7 @@ export class AgentSession {
 		} else {
 			this._appendCustomMessage(appMessage);
 		}
+		return undefined;
 	}
 
 	private _appendCustomMessage(appMessage: CustomMessage): void {
@@ -3818,6 +3860,7 @@ export class AgentSession {
 						});
 					});
 				},
+				submitMessage: (message, options) => this.submitCustomMessage(message, options),
 				sendUserMessage: (content, options) => {
 					this.sendUserMessage(content, options).catch((err) => {
 						runner.emitError({

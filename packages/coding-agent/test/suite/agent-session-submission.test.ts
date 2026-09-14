@@ -1,0 +1,502 @@
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ExtensionAPI } from "../../src/core/extensions/index.ts";
+import { createHarness, getAssistantTexts, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
+
+interface Deferred {
+	promise: Promise<void>;
+	resolve: () => void;
+}
+
+function createDeferred(): Deferred {
+	let resolve: () => void = () => {};
+	const promise = new Promise<void>((res) => {
+		resolve = res;
+	});
+	return { promise, resolve };
+}
+
+interface GatedHarness {
+	harness: Harness;
+	releaseToolExecution: () => void;
+	waitForToolStart: Promise<void>;
+}
+
+/** Harness with a `wait` tool that blocks until the caller releases it. */
+async function createGatedHarness(
+	options: Pick<HarnessOptions, "settings" | "extensionFactories"> = {},
+): Promise<GatedHarness> {
+	const release = createDeferred();
+	const waitTool: AgentTool = {
+		name: "wait",
+		label: "Wait",
+		description: "Block until released",
+		parameters: Type.Object({}),
+		execute: async () => {
+			await release.promise;
+			return {
+				content: [{ type: "text", text: "released" }],
+				details: {},
+			};
+		},
+	};
+	const harness = await createHarness({
+		tools: [waitTool],
+		settings: options.settings,
+		extensionFactories: options.extensionFactories,
+	});
+	const waitForToolStart = new Promise<void>((resolve) => {
+		const unsubscribe = harness.session.subscribe((event) => {
+			if (event.type === "tool_execution_start" && event.toolName === "wait") {
+				unsubscribe();
+				resolve();
+			}
+		});
+	});
+	return { harness, releaseToolExecution: release.resolve, waitForToolStart };
+}
+
+describe("AgentSession submission acceptance", () => {
+	const harnesses: Harness[] = [];
+
+	afterEach(() => {
+		while (harnesses.length > 0) {
+			harnesses.pop()?.cleanup();
+		}
+	});
+
+	it("accepts an idle triggering submission before the blocked tool execution completes", async () => {
+		const { harness, releaseToolExecution, waitForToolStart } = await createGatedHarness();
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("after release"),
+		]);
+
+		const content = [{ type: "text" as const, text: "submitted payload" }];
+		const details = { origin: "submission-test", level: 3 };
+		let accepted = false;
+		const receipt = harness.session
+			.submitCustomMessage({ customType: "idle-trigger", content, display: true, details }, { triggerTurn: true })
+			.then(() => {
+				accepted = true;
+			});
+
+		await waitForToolStart;
+		try {
+			expect(accepted).toBe(true);
+			expect(harness.session.isStreaming).toBe(true);
+
+			const submitted = harness.session.messages.find(
+				(message) => message.role === "custom" && message.customType === "idle-trigger",
+			);
+			expect(submitted).toMatchObject({ content, display: true, details });
+
+			const entries = harness.sessionManager.getEntries().filter((entry) => entry.type === "custom_message");
+			expect(entries).toHaveLength(1);
+			expect(entries[0]).toMatchObject({ customType: "idle-trigger", content, display: true, details });
+		} finally {
+			releaseToolExecution();
+			await receipt;
+			await harness.session.waitForIdle();
+		}
+
+		expect(getAssistantTexts(harness)).toContain("after release");
+	});
+
+	it.each(["steer", "followUp"] as const)(
+		"accepts a %s submission while a tool execution is blocked and delivers it exactly once",
+		async (deliverAs) => {
+			const { harness, releaseToolExecution, waitForToolStart } = await createGatedHarness();
+			harnesses.push(harness);
+			let sawQueuedPayload = false;
+			const seesQueuedPayload = (messages: readonly unknown[]): boolean =>
+				messages.some((message) => getMessageText(message) === "queued payload");
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+				(context) => {
+					sawQueuedPayload ||= seesQueuedPayload(context.messages);
+					return fauxAssistantMessage("original turn complete");
+				},
+				(context) => {
+					sawQueuedPayload ||= seesQueuedPayload(context.messages);
+					return fauxAssistantMessage("handled queued message");
+				},
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await waitForToolStart;
+
+			let accepted = false;
+			const receipt = harness.session
+				.submitCustomMessage(
+					{ customType: `queued-${deliverAs}`, content: "queued payload", display: true, details: { deliverAs } },
+					{ deliverAs },
+				)
+				.then(() => {
+					accepted = true;
+				});
+
+			try {
+				await receipt;
+				expect(accepted).toBe(true);
+				expect(harness.session.isStreaming).toBe(true);
+			} finally {
+				releaseToolExecution();
+				await promptPromise;
+				await harness.session.waitForIdle();
+			}
+
+			const delivered = harness.session.messages.filter(
+				(message) => message.role === "custom" && message.customType === `queued-${deliverAs}`,
+			);
+			expect(delivered).toHaveLength(1);
+			expect(sawQueuedPayload).toBe(true);
+			expect(getAssistantTexts(harness)).toContain("original turn complete");
+		},
+	);
+
+	it("stores a nextTurn submission without a provider call and surfaces it on the next prompt", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		let sawCustomMessage = false;
+		harness.setResponses([
+			(context) => {
+				sawCustomMessage = context.messages.some(
+					(message) =>
+						message.role === "user" &&
+						typeof message.content !== "string" &&
+						message.content.some((part) => part.type === "text" && part.text === "carry this"),
+				);
+				return fauxAssistantMessage("prompt response");
+			},
+		]);
+
+		await harness.session.submitCustomMessage(
+			{ customType: "next-turn", content: "carry this", display: true, details: {} },
+			{ deliverAs: "nextTurn" },
+		);
+
+		expect(harness.getPendingResponseCount()).toBe(1);
+		expect(harness.session.messages).toHaveLength(0);
+
+		await harness.session.prompt("normal prompt");
+
+		expect(sawCustomMessage).toBe(true);
+		expect(harness.session.messages.map((message) => message.role)).toEqual([
+			"system",
+			"user",
+			"custom",
+			"assistant",
+		]);
+	});
+
+	it("appends an idle non-triggering submission without consuming a provider response", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("unused")]);
+
+		await harness.session.submitCustomMessage({
+			customType: "idle-append",
+			content: "appended payload",
+			display: false,
+			details: { note: "nontriggering" },
+		});
+
+		expect(harness.session.messages.map((message) => message.role)).toEqual(["custom"]);
+		expect(harness.getPendingResponseCount()).toBe(1);
+		expect(getAssistantTexts(harness)).toEqual([]);
+	});
+
+	it("accepts two concurrent idle triggering submissions and delivers each exactly once", async () => {
+		const { harness, releaseToolExecution, waitForToolStart } = await createGatedHarness();
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("combined response"),
+		]);
+
+		const errors: string[] = [];
+		harness.session.extensionRunner.onError((error) => {
+			errors.push(`${error.event}:${error.error}`);
+		});
+
+		const first = harness.session.submitCustomMessage(
+			{ customType: "concurrent-a", content: "first", display: true, details: {} },
+			{ triggerTurn: true },
+		);
+		const second = harness.session.submitCustomMessage(
+			{ customType: "concurrent-b", content: "second", display: true, details: {} },
+			{ triggerTurn: true },
+		);
+
+		await Promise.all([first, second]);
+		await waitForToolStart;
+
+		try {
+			expect(harness.session.isStreaming).toBe(true);
+		} finally {
+			releaseToolExecution();
+			await harness.session.waitForIdle();
+		}
+
+		const customTypes = harness.session.messages
+			.filter((message) => message.role === "custom")
+			.map((message) => message.customType);
+		expect(customTypes).toEqual(["concurrent-a", "concurrent-b"]);
+		expect(errors).toEqual([]);
+		expect(getAssistantTexts(harness)).toContain("combined response");
+	});
+
+	it("rejects an idle triggering submission before admission when auth or model is missing", async () => {
+		const noAuth = await createHarness({ withConfiguredAuth: false });
+		harnesses.push(noAuth);
+		const entriesBefore = noAuth.sessionManager.getEntries().length;
+		await expect(
+			noAuth.session.submitCustomMessage(
+				{ customType: "no-auth", content: "payload", display: true, details: {} },
+				{ triggerTurn: true },
+			),
+		).rejects.toThrow(`No API key found for ${noAuth.getModel().provider}.`);
+		expect(noAuth.session.messages).toHaveLength(0);
+		expect(noAuth.sessionManager.getEntries()).toHaveLength(entriesBefore);
+
+		const noModel = await createHarness();
+		harnesses.push(noModel);
+		const modelSpy = vi.spyOn(noModel.session, "model", "get").mockReturnValue(undefined);
+		try {
+			await expect(
+				noModel.session.submitCustomMessage(
+					{ customType: "no-model", content: "payload", display: true, details: {} },
+					{ triggerTurn: true },
+				),
+			).rejects.toThrow("No model selected.");
+		} finally {
+			modelSpy.mockRestore();
+		}
+		expect(noModel.session.messages).toHaveLength(0);
+	});
+
+	it("rejects submissions after session disposal for the session method and the captured extension API", async () => {
+		let extensionApi: ExtensionAPI | undefined;
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					extensionApi = pi;
+				},
+			],
+		});
+		harnesses.push(harness);
+
+		harness.session.dispose();
+
+		await expect(
+			harness.session.submitCustomMessage(
+				{ customType: "after-dispose", content: "payload", display: true, details: {} },
+				{ triggerTurn: true },
+			),
+		).rejects.toThrow();
+
+		if (!extensionApi) {
+			throw new Error("extension factory did not expose an ExtensionAPI");
+		}
+		let outcome: "resolved" | "rejected" = "resolved";
+		try {
+			await extensionApi.submitMessage(
+				{ customType: "after-dispose-api", content: "payload", display: true, details: {} },
+				{ triggerTurn: true },
+			);
+		} catch (error) {
+			expect(error).toBeInstanceOf(Error);
+			outcome = "rejected";
+		}
+		expect(outcome).toBe("rejected");
+	});
+
+	it("rejects a triggering submission while a standalone manual compaction is held", async () => {
+		const compactionStarted = createDeferred();
+		const compactionRelease = createDeferred();
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async (event) => {
+						compactionStarted.resolve();
+						await compactionRelease.promise;
+						return {
+							compaction: {
+								summary: "manual compacted",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
+		await harness.session.prompt("first");
+		await harness.session.prompt("second");
+
+		const messagesBefore = harness.session.messages.length;
+		const compaction = harness.session.compact();
+		await compactionStarted.promise;
+
+		try {
+			await expect(
+				harness.session.submitCustomMessage(
+					{ customType: "blocked-compaction", content: "payload", display: true, details: {} },
+					{ triggerTurn: true },
+				),
+			).rejects.toThrow(/compaction/i);
+			expect(harness.session.isStreaming).toBe(false);
+			expect(harness.session.messages).toHaveLength(messagesBefore);
+			expect(harness.getPendingResponseCount()).toBe(0);
+		} finally {
+			compactionRelease.resolve();
+			await compaction;
+		}
+	});
+
+	it("keeps an accepted receipt resolved when the triggered turn ends in a provider error", async () => {
+		const harness = await createHarness({ settings: { retry: { enabled: false } } });
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid_api_key" })]);
+
+		let accepted = false;
+		const receipt = harness.session
+			.submitCustomMessage(
+				{ customType: "terminal-error", content: "payload", display: true, details: {} },
+				{ triggerTurn: true },
+			)
+			.then(() => {
+				accepted = true;
+			});
+
+		await receipt;
+		await harness.session.waitForIdle();
+
+		const last = harness.session.messages[harness.session.messages.length - 1];
+		expect(last?.role).toBe("assistant");
+		if (last?.role === "assistant") {
+			expect(last.stopReason).toBe("error");
+			expect(last.stopReason).not.toBe("stop");
+		}
+		expect(harness.eventsOfType("auto_retry_start")).toEqual([]);
+		expect(accepted).toBe(true);
+	});
+
+	it("exposes ExtensionAPI.submitMessage through a real extension factory and accepts before the run completes", async () => {
+		let extensionApi: ExtensionAPI | undefined;
+		const { harness, releaseToolExecution, waitForToolStart } = await createGatedHarness({
+			extensionFactories: [
+				(pi) => {
+					extensionApi = pi;
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("after extension submission"),
+		]);
+
+		if (!extensionApi) {
+			throw new Error("extension factory did not expose an ExtensionAPI");
+		}
+		let accepted = false;
+		const receipt = extensionApi
+			.submitMessage(
+				{ customType: "extension-submission", content: "from extension", display: true, details: { via: "pi" } },
+				{ triggerTurn: true },
+			)
+			.then(() => {
+				accepted = true;
+			});
+
+		await waitForToolStart;
+		try {
+			expect(accepted).toBe(true);
+			expect(harness.session.isStreaming).toBe(true);
+		} finally {
+			releaseToolExecution();
+			await receipt;
+			await harness.session.waitForIdle();
+		}
+
+		expect(
+			harness.session.messages.some(
+				(message) => message.role === "custom" && message.customType === "extension-submission",
+			),
+		).toBe(true);
+	});
+
+	it("keeps sendCustomMessage pending until the blocked execution completes", async () => {
+		const { harness, releaseToolExecution, waitForToolStart } = await createGatedHarness();
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("after send"),
+		]);
+
+		let settled = false;
+		const sendPromise = harness.session
+			.sendCustomMessage(
+				{ customType: "send-pending", content: "payload", display: true, details: {} },
+				{ triggerTurn: true },
+			)
+			.then(() => {
+				settled = true;
+			});
+
+		await waitForToolStart;
+		try {
+			expect(settled).toBe(false);
+			expect(harness.session.isStreaming).toBe(true);
+		} finally {
+			releaseToolExecution();
+			await sendPromise;
+			await harness.session.waitForIdle();
+		}
+
+		expect(settled).toBe(true);
+		expect(getAssistantTexts(harness)).toContain("after send");
+	});
+});
+
+it("rejects disposal during an awaited authentication check without admitting input", async () => {
+	const harness = await createHarness();
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const runtime = harness.session.modelRuntime;
+	const checkAuth = runtime.checkAuth.bind(runtime);
+	vi.spyOn(runtime, "hasConfiguredAuth").mockReturnValue(false);
+	vi.spyOn(runtime, "checkAuth").mockImplementation(async (...args) => {
+		entered.resolve();
+		await release.promise;
+		return checkAuth(...args);
+	});
+	const receipt = harness.session.submitCustomMessage(
+		{ customType: "late-auth", content: "never admitted", display: true },
+		{ triggerTurn: true },
+	);
+	const rejected = expect(receipt).rejects.toThrow(/stale/i);
+	try {
+		await entered.promise;
+		harness.session.dispose();
+	} finally {
+		release.resolve();
+		try {
+			await rejected;
+		} finally {
+			harness.cleanup();
+		}
+	}
+	expect(harness.eventsOfType("agent_start")).toHaveLength(0);
+	expect(harness.session.messages).toHaveLength(0);
+	expect(harness.sessionManager.getEntries().some((entry) => entry.type === "custom_message")).toBe(false);
+});

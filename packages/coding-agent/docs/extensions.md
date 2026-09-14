@@ -1648,6 +1648,21 @@ pi.sendMessage({
 - `triggerTurn: true` - If agent is idle, trigger an LLM response immediately. Only applies to `"steer"` and `"followUp"` modes (ignored for `"nextTurn"`). Without it, an idle session stores the message without starting a turn.
 - `triggerTurn: false` while streaming - The message is not steered or queued as a follow-up; it is appended after the current turn ends.
 
+### pi.submitMessage(message, options?)
+
+Same custom-message payload and delivery options as `pi.sendMessage()`, but returns a `Promise<void>` that resolves when the receiving session accepts the message into its native input path. It does not await model execution or a reply.
+
+```typescript
+await pi.submitMessage({
+  customType: "child-question",
+  content: "Which implementation should I use?",
+  display: true,
+  details: { childId: "child-123" },
+}, { triggerTurn: true, deliverAs: "followUp" });
+```
+
+A triggering message wakes an idle session or queues into an active run. Idle wakeup validates model and auth prerequisites; a disposed session or standalone compaction rejects the submission, and preflight rechecks state after awaiting authentication. `nextTurn` and nontriggering delivery keep `sendMessage()` semantics. Rejection reports the submission failure directly; failures after acceptance arrive through normal session events. Acceptance does not mean the model reads or answers the message, nor that it survives a process crash. `pi.sendMessage()` stays a void API.
+
 ### pi.sendUserMessage(content, options?)
 
 Send a user message to the agent. Unlike `sendMessage()` which sends custom messages, this sends an actual user message that appears as if typed by the user. It starts or queues a turn unless an `input` handler handles it or, with `expandPromptTemplates: true`, it runs an extension command.

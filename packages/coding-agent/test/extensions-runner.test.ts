@@ -82,6 +82,7 @@ describe("ExtensionRunner", () => {
 
 	const extensionActions: ExtensionActions = {
 		sendMessage: () => {},
+		submitMessage: async () => {},
 		sendUserMessage: () => {},
 		appendEntry: () => {},
 		appendUsage: () => {},
