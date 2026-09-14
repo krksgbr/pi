@@ -1016,3 +1016,34 @@ describe("AgentSession compaction characterization", () => {
 		expect(disabledSpy).not.toHaveBeenCalled();
 	});
 });
+
+describe("manual compaction cancelled before provider dispatch", () => {
+	it.each(["start", "hook"] as const)("does not request a summary after cancellation at %s", async (boundary) => {
+		let abort = () => {};
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", () => {
+						if (boundary === "hook") abort();
+					});
+				},
+			],
+		});
+		abort = () => harness.session.abortCompaction();
+		const unsubscribe = harness.session.subscribe((event) => {
+			if (boundary === "start" && event.type === "compaction_start") abort();
+		});
+		try {
+			seedCompactableSession(harness);
+			harness.setResponses([fauxAssistantMessage("must not request a summary")]);
+			await expect(harness.session.compact()).rejects.toMatchObject({ name: "AbortError" });
+			expect(harness.getPendingResponseCount()).toBe(1);
+			expect(harness.session.isIdle).toBe(true);
+			expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({ aborted: true });
+			expect(harness.sessionManager.getEntries().some((entry) => entry.type === "compaction")).toBe(false);
+		} finally {
+			unsubscribe();
+			harness.cleanup();
+		}
+	});
+});

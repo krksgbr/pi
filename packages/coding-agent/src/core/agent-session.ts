@@ -3192,6 +3192,7 @@ export class AgentSession {
 	): Promise<CompactionResult> {
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
 		const request = await this._getSummarizationRequestAuth(model, signal);
+		signal.throwIfAborted();
 		return compact(
 			preparation,
 			request.model,
@@ -3237,6 +3238,7 @@ export class AgentSession {
 		let cancelledByExtension = false;
 
 		try {
+			this._compactionAbortController.signal.throwIfAborted();
 			const model = this.model;
 			if (!model) {
 				throw new Error(formatNoModelSelectedMessage());
@@ -3278,7 +3280,7 @@ export class AgentSession {
 					fromExtension = true;
 				}
 			}
-
+			this._compactionAbortController.signal.throwIfAborted();
 			let summary: string;
 			let firstKeptEntryId: string;
 			let tokensBefore: number;
