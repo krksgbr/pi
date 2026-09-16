@@ -1,4 +1,5 @@
 import { open } from "node:fs/promises";
+import { stripAnsi } from "../../utils/ansi.ts";
 import { createOutputFileStream, type OutputFileResult, type OutputFileStream } from "../../utils/output-files.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type TruncationResult, truncateTail } from "./truncate.ts";
 
@@ -161,7 +162,10 @@ export class OutputAccumulator {
 		return this.currentLineBytes;
 	}
 
-	private appendDecodedText(text: string): void {
+	private appendDecodedText(rawText: string): void {
+		// The model consumes text, not a terminal stream: color and control escapes
+		// would otherwise consume context and truncation budget.
+		const text = stripAnsi(rawText);
 		if (text.length === 0) {
 			return;
 		}
