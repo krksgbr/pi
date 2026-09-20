@@ -14,6 +14,7 @@ export {
 } from "./config.ts";
 export {
 	AgentSession,
+	type AgentSessionAbortSource,
 	type AgentSessionConfig,
 	type AgentSessionEvent,
 	type AgentSessionEventListener,
@@ -88,6 +89,12 @@ export type {
 	ContextEditEntryDraft,
 	ContextEvent,
 	ContextEventResult,
+	ContextTransitionApplicationContext,
+	ContextTransitionApplicationResult,
+	ContextTransitionCancellationSource,
+	ContextTransitionOutcome,
+	ContextTransitionRequest,
+	ContextTransitionReservation,
 	ContextUsage,
 	ContextWithSystemEvent,
 	CustomEntryDraft,

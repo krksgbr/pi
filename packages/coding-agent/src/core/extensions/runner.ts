@@ -434,6 +434,7 @@ export class ExtensionRunner {
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.submitMessage = actions.submitMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
+		this.runtime.requestContextTransition = actions.requestContextTransition;
 		this.runtime.appendEntry = actions.appendEntry;
 		this.runtime.appendUsage = actions.appendUsage;
 		this.runtime.setSessionName = actions.setSessionName;

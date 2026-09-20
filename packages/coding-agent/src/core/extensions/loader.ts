@@ -185,6 +185,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		sendMessage: notInitialized,
 		submitMessage: notInitialized,
 		sendUserMessage: notInitialized,
+		requestContextTransition: notInitialized,
 		appendEntry: notInitialized,
 		appendUsage: notInitialized,
 		setSessionName: notInitialized,
@@ -422,6 +423,10 @@ function createExtensionAPI(
 			runtime.sendUserMessage(content, options);
 		},
 
+		requestContextTransition(request) {
+			assertActive();
+			return runtime.requestContextTransition(request);
+		},
 		appendEntry(customType: string, data?: unknown): void {
 			assertActive();
 			runtime.appendEntry(customType, data);

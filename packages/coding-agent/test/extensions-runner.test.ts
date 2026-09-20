@@ -84,6 +84,7 @@ describe("ExtensionRunner", () => {
 		sendMessage: () => {},
 		submitMessage: async () => {},
 		sendUserMessage: () => {},
+		requestContextTransition: () => ({ accepted: true }),
 		appendEntry: () => {},
 		appendUsage: () => {},
 		setSessionName: () => {},

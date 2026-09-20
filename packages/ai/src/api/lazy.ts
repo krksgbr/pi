@@ -1,4 +1,5 @@
 import type { Api, AssistantMessage, AssistantMessageEvent, Model, ProviderStreams } from "../types.ts";
+import { createAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 
 function createSetupErrorMessage(
@@ -6,12 +7,38 @@ function createSetupErrorMessage(
 	error: unknown,
 	timestamp: number,
 	stopReason: "error" | "aborted",
+	setup?: { signal: AbortSignal | undefined },
 ): AssistantMessage {
+	const signalAborted = setup?.signal?.aborted;
 	return {
 		role: "assistant",
 		content: [],
 		api: model.api,
 		provider: model.provider,
+		...(setup
+			? {
+					diagnostics: [
+						createAssistantMessageDiagnostic("request_setup_failure", error, {
+							phase: "lazy_provider_setup",
+							...(signalAborted !== undefined ? { signalAborted } : {}),
+							abortSource:
+								setup.signal === undefined
+									? "unknown_signal"
+									: signalAborted
+										? "request_signal"
+										: "setup_operation",
+							...(signalAborted && setup.signal?.reason !== undefined
+								? {
+										signalReason:
+											setup.signal.reason instanceof Error
+												? setup.signal.reason.message
+												: String(setup.signal.reason),
+									}
+								: {}),
+						}),
+					],
+				}
+			: {}),
 		model: model.id,
 		usage: {
 			input: 0,
@@ -77,17 +104,27 @@ export function lazyStream(
 		observer?.onResult?.(result);
 	};
 
-	setup()
-		.then((inner) => forwardStream(outer, inner, observer, observeResult))
-		.catch((error) => {
+	setup().then(
+		(inner) =>
+			void forwardStream(outer, inner, observer, observeResult).catch((error) => {
+				const reason = signal?.aborted ? "aborted" : "error";
+				const message = createSetupErrorMessage(model, error, startedAt, reason);
+				const event: AssistantMessageEvent = { type: "error", reason, error: message };
+				outer.push(event);
+				observer?.onEvent?.(event);
+				outer.end(message);
+				observeResult(message);
+			}),
+		(error) => {
 			const reason = signal?.aborted ? "aborted" : "error";
-			const message = createSetupErrorMessage(model, error, startedAt, reason);
+			const message = createSetupErrorMessage(model, error, startedAt, reason, { signal });
 			const event: AssistantMessageEvent = { type: "error", reason, error: message };
 			outer.push(event);
 			observer?.onEvent?.(event);
 			outer.end(message);
 			observeResult(message);
-		});
+		},
+	);
 
 	return outer;
 }

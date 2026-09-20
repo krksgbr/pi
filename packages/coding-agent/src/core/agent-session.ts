@@ -45,6 +45,7 @@ import type {
 	AssistantMessage,
 	AuthResult,
 	ImageContent,
+	JsonObject,
 	Model,
 	ProviderHeaders,
 	SystemMessage,
@@ -99,6 +100,11 @@ import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
 import {
 	type AgentActivityOutcome,
 	type BoundaryContextPreview,
+	type ContextTransitionApplicationResult,
+	type ContextTransitionCancellationSource,
+	type ContextTransitionOutcome,
+	type ContextTransitionRequest,
+	type ContextTransitionReservation,
 	type ContextUsage,
 	type ExecuteToolOptions,
 	type ExtensionCommandContextActions,
@@ -231,6 +237,12 @@ export type AgentSessionEvent =
 			willRetry: boolean;
 	  }
 	| { type: "agent_settled"; aborted: boolean }
+	| {
+			type: "context_transition";
+			id: string;
+			state: ContextTransitionLifecycleState["state"];
+			outcome?: ContextTransitionOutcome;
+	  }
 	| {
 			type: "queue_update";
 			steering: readonly string[];
@@ -424,6 +436,43 @@ export function resolveTreeNavigationTarget(entry: SessionEntry): TreeNavigation
 	return { newLeafId: entry.id };
 }
 
+export type AgentSessionAbortSource = "user" | "parent_shutdown";
+
+export type ContextTransitionLifecycleState =
+	| { state: "idle" }
+	| { state: "requested"; id: string }
+	| { state: "quiescing"; id: string }
+	| { state: "applying"; id: string }
+	| { state: "continuing"; id: string }
+	| { state: "completed"; id: string }
+	| { state: "cancelled"; id: string; reason: string; source: ContextTransitionCancellationSource }
+	| {
+			state: "failed";
+			id: string;
+			phase: "application" | "request_setup" | "provider_stream";
+			error: string;
+	  };
+
+type ActiveContextTransition = {
+	request: ContextTransitionRequest;
+	abortController: AbortController;
+	reservedLeafId: string | null;
+	sourceBoundary?: { leafId: string; result: ToolResultMessage };
+	sourceRevisionInvalid?: string;
+	commitStarted: boolean;
+	commitCompleted: boolean;
+	cancellation?: {
+		source: "user" | "parent_shutdown";
+		reason: string;
+	};
+};
+
+const isActiveContextTransitionState = (state: ContextTransitionLifecycleState): boolean =>
+	state.state === "requested" ||
+	state.state === "quiescing" ||
+	state.state === "applying" ||
+	state.state === "continuing";
+
 // ============================================================================
 // AgentSession Class
 // ============================================================================
@@ -450,6 +499,10 @@ export class AgentSession {
 	readonly settingsManager: SettingsManager;
 
 	private _scopedModels: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
+
+	private _contextTransitionState: ContextTransitionLifecycleState = { state: "idle" };
+	private _activeContextTransition: ActiveContextTransition | undefined;
+	private _activeToolBatchSize = 0;
 
 	// Event subscription state
 	private _unsubscribeAgent?: () => void;
@@ -768,7 +821,10 @@ export class AgentSession {
 	 * happens here instead of in wrappers.
 	 */
 	private _installAgentToolHooks(): void {
-		this.agent.beforeToolCall = (context) => this._beforeToolCall(context);
+		this.agent.beforeToolCall = (context) => {
+			this._activeToolBatchSize = context.assistantMessage.content.filter((part) => part.type === "toolCall").length;
+			return this._beforeToolCall(context);
+		};
 		this.agent.afterToolCall = (context) => this._afterToolCall(context);
 	}
 
@@ -1007,6 +1063,8 @@ export class AgentSession {
 			this._boundaryDispatchedMessages.add(turn.message);
 			const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, turn.toolResults);
 			const previousDecision = await previousFinishTurn?.(turn, signal);
+			// The boundary has committed its drafts before the transition stops the low-level loop.
+			if (this._contextTransitionState.state === "requested") return { action: "end" };
 			if (previousDecision?.action === "end") return previousDecision;
 			if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
 			return undefined;
@@ -1044,7 +1102,7 @@ export class AgentSession {
 					type: "toolCall",
 					id: options.toolCallId,
 					name: call.tool,
-					arguments: args,
+					arguments: args as JsonObject,
 				});
 			} catch (error) {
 				return errorResult(error instanceof Error ? error.message : String(error));
@@ -1191,6 +1249,356 @@ export class AgentSession {
 				thinkingLevel: this.agent.state.thinkingLevel,
 			};
 		};
+	}
+
+	private _setContextTransitionState(state: ContextTransitionLifecycleState): void {
+		this._contextTransitionState = state;
+		if (
+			state.state === "requested" ||
+			state.state === "quiescing" ||
+			state.state === "applying" ||
+			state.state === "continuing"
+		) {
+			this._emit({ type: "context_transition", id: state.id, state: state.state });
+		}
+	}
+
+	private _requestContextTransition(request: ContextTransitionRequest): ContextTransitionReservation {
+		if (!this._isAgentRunActive) {
+			return {
+				accepted: false,
+				reason: "not_running",
+				message: "Context transitions can only be reserved by a tool in an active agent run.",
+			};
+		}
+		if (this._activeToolBatchSize !== 1) {
+			return {
+				accepted: false,
+				reason: "mixed_tool_batch",
+				message: `Context transitions require a single-call tool batch; received ${this._activeToolBatchSize} calls. Reissue context_compact alone after sibling tool work is complete.`,
+			};
+		}
+		if (isActiveContextTransitionState(this._contextTransitionState)) {
+			return {
+				accepted: false,
+				reason: "already_reserved",
+				message: `Context transition ${this._activeContextTransition?.request.id ?? "unknown"} is already reserved.`,
+			};
+		}
+		this._activeContextTransition = {
+			request,
+			abortController: new AbortController(),
+			reservedLeafId: this.sessionManager.getLeafId(),
+			commitStarted: false,
+			commitCompleted: false,
+		};
+		this._setContextTransitionState({ state: "requested", id: request.id });
+		return { accepted: true };
+	}
+
+	private async _reportContextTransitionOutcome(outcome: ContextTransitionOutcome): Promise<void> {
+		const transition = this._activeContextTransition;
+		if (!transition) return;
+		this._emit({
+			type: "context_transition",
+			id: transition.request.id,
+			state: this._contextTransitionState.state,
+			outcome,
+		});
+		try {
+			await transition.request.onOutcome?.(outcome);
+		} catch (error) {
+			this._extensionRunner.emitError({
+				extensionPath: "<context-transition>",
+				event: "context_transition_outcome",
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	private _assistantFailurePhase(message: AssistantMessage): "request_setup" | "provider_stream" {
+		return message.diagnostics?.some((diagnostic) => diagnostic.type === "request_setup_failure")
+			? "request_setup"
+			: "provider_stream";
+	}
+
+	private _contextTransitionCancellation(
+		transition: ActiveContextTransition,
+	): ActiveContextTransition["cancellation"] {
+		return transition.cancellation;
+	}
+
+	private _cancelActiveContextTransition(source: "user" | "parent_shutdown", reason: string): void {
+		const transition = this._activeContextTransition;
+		if (!transition) return;
+		if (transition.cancellation?.source === "parent_shutdown") return;
+		if (transition.cancellation && source !== "parent_shutdown") return;
+		transition.cancellation = { source, reason };
+		if (!transition.abortController.signal.aborted) {
+			transition.abortController.abort(new Error(reason));
+		}
+	}
+
+	private async _restoreContextTransitionLeaf(originalLeafId: string | null): Promise<void> {
+		const oldLeafId = this.sessionManager.getLeafId();
+		if (oldLeafId !== originalLeafId) {
+			if (originalLeafId === null) {
+				this.sessionManager.resetLeaf();
+			} else {
+				this.sessionManager.branch(originalLeafId);
+			}
+		}
+		// Keep the canonical projection and the active agent snapshot in step after rollback.
+		this._refreshFinalizedContext();
+		if (oldLeafId !== originalLeafId) {
+			await this._extensionRunner.emit({
+				type: "session_tree",
+				newLeafId: originalLeafId,
+				oldLeafId,
+				summaryEntry: undefined,
+			});
+		}
+	}
+
+	private _contextTransitionStaleReason(transition: ActiveContextTransition): string | undefined {
+		if (transition.sourceRevisionInvalid) return transition.sourceRevisionInvalid;
+		const source = transition.sourceBoundary;
+		if (!source) return "The reserving tool result did not establish a source boundary";
+		const entry = this.sessionManager.getEntry(source.leafId);
+		if (
+			entry?.type !== "message" ||
+			entry.message !== source.result ||
+			source.result.toolCallId !== transition.request.id
+		) {
+			return "The reserving tool result no longer matches its persisted source boundary";
+		}
+		if (this.sessionManager.getLeafId() !== source.leafId)
+			return "Conversation advanced after the reserving tool result";
+		return undefined;
+	}
+
+	private async _commitContextTransitionReplacement(
+		transition: ActiveContextTransition,
+		createReplacement: () => string | Promise<string>,
+	): Promise<ContextTransitionApplicationResult> {
+		if (transition.commitStarted) {
+			return {
+				status: "cancelled",
+				source: "application",
+				reason: "Context transition replacement was already committed or attempted",
+			};
+		}
+		transition.commitStarted = true;
+
+		const sourceLeafId = transition.sourceBoundary?.leafId ?? null;
+		const staleReason = this._contextTransitionStaleReason(transition);
+		if (staleReason) {
+			return { status: "cancelled", source: "stale_revision", reason: staleReason };
+		}
+
+		try {
+			transition.abortController.signal.throwIfAborted();
+			const targetId = await createReplacement();
+			transition.abortController.signal.throwIfAborted();
+			const targetEntry = this.sessionManager.getEntry(targetId);
+			if (!targetEntry) throw new Error(`Context transition replacement entry ${targetId} was not found`);
+			this.sessionManager.branch(targetId);
+			this._refreshFinalizedContext();
+			await this._extensionRunner.emit({
+				type: "session_tree",
+				newLeafId: targetId,
+				oldLeafId: sourceLeafId,
+				summaryEntry: targetEntry.type === "branch_summary" ? targetEntry : undefined,
+			});
+			transition.commitCompleted = true;
+			return { status: "applied" };
+		} catch (cause) {
+			try {
+				await this._restoreContextTransitionLeaf(sourceLeafId ?? null);
+			} catch (restoreCause) {
+				const error = cause instanceof Error ? cause : new Error(String(cause));
+				const restoreMessage = restoreCause instanceof Error ? restoreCause.message : String(restoreCause);
+				error.message = `${error.message}; failed to restore source boundary: ${restoreMessage}`;
+				throw error;
+			}
+			throw cause;
+		}
+	}
+
+	private async _acknowledgeContextTransitionContinuation(message: AssistantMessage): Promise<void> {
+		const transition = this._activeContextTransition;
+		if (
+			!transition ||
+			this._contextTransitionState.state !== "continuing" ||
+			transition.cancellation !== undefined ||
+			this._agentRunAbortRequested ||
+			message.stopReason === "error" ||
+			message.stopReason === "aborted"
+		) {
+			return;
+		}
+		this._setContextTransitionState({ state: "completed", id: transition.request.id });
+		await this._reportContextTransitionOutcome({ status: "completed" });
+		this._activeContextTransition = undefined;
+	}
+
+	private async _finishContextTransitionCancellation(
+		transition: ActiveContextTransition,
+		phase: "quiescing" | "application" | "continuation",
+		source: ContextTransitionCancellationSource,
+		reason: string,
+	): Promise<boolean> {
+		this._setContextTransitionState({ state: "cancelled", id: transition.request.id, source, reason });
+		await this._reportContextTransitionOutcome({ status: "cancelled", phase, source, reason });
+		this._activeContextTransition = undefined;
+		// A cancelled transition terminates this logical execution. Agent queues remain
+		// available for an explicit later prompt, but must never auto-run after abort.
+		return false;
+	}
+
+	private async _advanceContextTransition(): Promise<boolean | undefined> {
+		const transition = this._activeContextTransition;
+		if (!transition) return undefined;
+
+		if (this._contextTransitionState.state === "continuing") {
+			const message = this._lastAssistantMessage;
+			if (transition.cancellation || message?.stopReason === "aborted") {
+				const cancellation = transition.cancellation ?? {
+					source: "continuation" as const,
+					reason: message?.errorMessage ?? "Context-transition continuation was aborted",
+				};
+				return this._finishContextTransitionCancellation(
+					transition,
+					"continuation",
+					cancellation.source,
+					cancellation.reason,
+				);
+			}
+			if (!message) {
+				const error = new Error("Context-transition continuation ended without an assistant message");
+				this._setContextTransitionState({
+					state: "failed",
+					id: transition.request.id,
+					phase: "provider_stream",
+					error: error.message,
+				});
+				await this._reportContextTransitionOutcome({
+					status: "failed",
+					phase: "provider_stream",
+					error,
+					signalAborted: false,
+				});
+				this._activeContextTransition = undefined;
+				return this.agent.hasQueuedMessages();
+			}
+			if (message.stopReason === "error") {
+				const phase = this._assistantFailurePhase(message);
+				const error = new Error(message.errorMessage ?? "Context-transition continuation failed");
+				this._setContextTransitionState({
+					state: "failed",
+					id: transition.request.id,
+					phase,
+					error: error.message,
+				});
+				await this._reportContextTransitionOutcome({
+					status: "failed",
+					phase,
+					error,
+					signalAborted: transition.abortController.signal.aborted,
+					diagnostics: message.diagnostics,
+				});
+				this._activeContextTransition = undefined;
+				return this.agent.hasQueuedMessages();
+			}
+			this._setContextTransitionState({ state: "completed", id: transition.request.id });
+			await this._reportContextTransitionOutcome({ status: "completed" });
+			this._activeContextTransition = undefined;
+			return this.agent.hasQueuedMessages();
+		}
+
+		if (this._contextTransitionState.state !== "requested") return undefined;
+		this._setContextTransitionState({ state: "quiescing", id: transition.request.id });
+		const cancellationBeforeApplication = this._contextTransitionCancellation(transition);
+		if (cancellationBeforeApplication) {
+			return this._finishContextTransitionCancellation(
+				transition,
+				"quiescing",
+				cancellationBeforeApplication.source,
+				cancellationBeforeApplication.reason,
+			);
+		}
+
+		const sourceLeafId = transition.sourceBoundary?.leafId ?? null;
+		this._setContextTransitionState({ state: "applying", id: transition.request.id });
+		const cancellation = this._contextTransitionCancellation(transition);
+		if (cancellation) {
+			return this._finishContextTransitionCancellation(
+				transition,
+				"application",
+				cancellation.source,
+				cancellation.reason,
+			);
+		}
+		const staleReason = this._contextTransitionStaleReason(transition);
+		if (staleReason) {
+			return this._finishContextTransitionCancellation(transition, "application", "stale_revision", staleReason);
+		}
+		try {
+			const result = await transition.request.apply({
+				signal: transition.abortController.signal,
+				sourceLeafId,
+				commit: (createReplacement) => this._commitContextTransitionReplacement(transition, createReplacement),
+			});
+			const cancellationDuringApplication = this._contextTransitionCancellation(transition);
+			if (cancellationDuringApplication) {
+				return this._finishContextTransitionCancellation(
+					transition,
+					"application",
+					cancellationDuringApplication.source,
+					cancellationDuringApplication.reason,
+				);
+			}
+			if (result.status === "cancelled") {
+				return this._finishContextTransitionCancellation(transition, "application", result.source, result.reason);
+			}
+			if (!transition.commitCompleted) {
+				throw new Error("Context transition reported applied without committing a replacement branch");
+			}
+
+			this._appendCustomMessage({
+				role: "custom",
+				...transition.request.continuation,
+				content: transition.request.continuation.content ?? [],
+				timestamp: Date.now(),
+			});
+			this._setContextTransitionState({ state: "continuing", id: transition.request.id });
+			return true;
+		} catch (cause) {
+			const error = cause instanceof Error ? cause : new Error(String(cause));
+			const cancellationDuringFailure = this._contextTransitionCancellation(transition);
+			if (cancellationDuringFailure) {
+				return this._finishContextTransitionCancellation(
+					transition,
+					"application",
+					cancellationDuringFailure.source,
+					cancellationDuringFailure.reason,
+				);
+			}
+			this._setContextTransitionState({
+				state: "failed",
+				id: transition.request.id,
+				phase: "application",
+				error: error.message,
+			});
+			await this._reportContextTransitionOutcome({
+				status: "failed",
+				phase: "application",
+				error,
+				signalAborted: transition.abortController.signal.aborted,
+			});
+			this._activeContextTransition = undefined;
+			return this.agent.hasQueuedMessages();
+		}
 	}
 
 	// =========================================================================
@@ -1412,9 +1820,17 @@ export class AgentSession {
 		// Handle session persistence
 		if (event.type === "message_end") {
 			let entryId: string | undefined;
+			const transition = this._activeContextTransition;
+			const capturesTransitionSource =
+				transition !== undefined &&
+				this._contextTransitionState.state === "requested" &&
+				event.message.role === "toolResult" &&
+				event.message.toolCallId === transition.request.id;
+			if (capturesTransitionSource && this.sessionManager.getLeafId() !== transition.reservedLeafId) {
+				transition.sourceRevisionInvalid = "Conversation advanced before the reserving tool result was committed";
+			}
 			// Check if this is a custom message from extensions
 			if (event.message.role === "custom") {
-				// Persist as CustomMessageEntry
 				entryId = this.sessionManager.appendCustomMessageEntry(
 					event.message.customType,
 					event.message.content,
@@ -1431,6 +1847,9 @@ export class AgentSession {
 				entryId = this.sessionManager.appendMessage(event.message);
 			}
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
+			if (capturesTransitionSource && entryId && event.message.role === "toolResult") {
+				transition.sourceBoundary = { leafId: entryId, result: event.message };
+			}
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
 
 			if (event.message.role === "assistant") {
@@ -1450,6 +1869,7 @@ export class AgentSession {
 					});
 					this._retryAttempt = 0;
 				}
+				await this._acknowledgeContextTransitionContinuation(assistantMsg);
 			}
 		}
 
@@ -1460,6 +1880,7 @@ export class AgentSession {
 		// handlers queued.
 		if (event.type === "turn_end") {
 			this._flushPendingCustomMessages();
+			this._activeToolBatchSize = 0;
 		}
 	};
 
@@ -1676,11 +2097,13 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
+		if (this._isAgentRunActive) this._agentRunAbortRequested = true;
 		try {
 			this.abortRetry();
 			this.abortCompaction();
 			this.abortBranchSummary();
 			this.abortBash();
+			this._cancelActiveContextTransition("parent_shutdown", "Context transition cancelled by parent shutdown");
 			this.agent.abort();
 		} catch {
 			// Dispose must succeed even if an abort hook throws.
@@ -1741,14 +2164,20 @@ export class AgentSession {
 		return model && { model, thinkingLevel: latest?.thinkingLevel };
 	}
 
-	/** Whether the session is currently processing an agent run or post-run continuation. */
+	/** Whether the session is processing a logical run, including a context transition and its continuation. */
 	get isStreaming(): boolean {
-		return this._isAgentRunActive;
+		return this._isAgentRunActive || isActiveContextTransitionState(this._contextTransitionState);
 	}
 
-	/** Whether the session has no active agent run, compaction, branch summary, retry, or queued continuation. */
+	/** Whether the session has no active agent run, transition, compaction, branch summary, retry, or queued continuation. */
 	get isIdle(): boolean {
-		return !this._isAgentRunActive && !this.isCompacting;
+		return (
+			!this._isAgentRunActive && !isActiveContextTransitionState(this._contextTransitionState) && !this.isCompacting
+		);
+	}
+
+	get contextTransitionState(): ContextTransitionLifecycleState {
+		return this._contextTransitionState;
 	}
 
 	/** Current effective system prompt, including changes not yet sent to the model. */
@@ -2200,25 +2629,30 @@ export class AgentSession {
 		// The run records the loadout in the transcript; restored tools that did not register by now
 		// are dropped, so a tool that never registers does not stay pending.
 		this._pendingToolNames.clear();
+		let runError: unknown;
 		try {
 			await this.agent.prompt(messages);
-			while (!this._agentRunAbortRequested) {
-				if (await this._handlePostAgentRun()) {
-					if (this._agentRunAbortRequested) break;
-					await this.agent.continue();
-					continue;
-				}
-				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
+			while (true) {
+				const decision = await this._handlePostAgentRun();
+				if (decision === "terminate" || this._agentRunAbortRequested) break;
+				if (decision === "ordinary" && !(await this._runBeforeSettleBoundary())) break;
 				if (this._agentRunAbortRequested) break;
 				await this.agent.continue();
 			}
+		} catch (error) {
+			runError = error;
+			throw error;
 		} finally {
-			if (this._agentRunAbortRequested) this._finishCancelledRetry();
-			this._failedResponse = undefined;
-			this._runSystemPromptOptions = undefined;
-			this._flushPendingBashMessages();
-			this._flushPendingCustomMessages();
-			await this._emitAgentSettled();
+			try {
+				await this._finalizeUnfinishedContextTransition(runError);
+			} finally {
+				if (this._agentRunAbortRequested) this._finishCancelledRetry();
+				this._failedResponse = undefined;
+				this._runSystemPromptOptions = undefined;
+				this._flushPendingBashMessages();
+				this._flushPendingCustomMessages();
+				await this._emitAgentSettled();
+			}
 		}
 	}
 
@@ -2286,25 +2720,72 @@ export class AgentSession {
 		return messages;
 	}
 
-	private async _handlePostAgentRun(): Promise<boolean> {
+	private async _finalizeUnfinishedContextTransition(runError: unknown): Promise<void> {
+		const transition = this._activeContextTransition;
+		if (!transition) return;
+		const state = this._contextTransitionState.state;
+		const phase = state === "continuing" ? "continuation" : state === "applying" ? "application" : "quiescing";
+		const cancellation =
+			transition.cancellation ??
+			(this._agentRunAbortRequested
+				? { source: "user" as const, reason: "Context transition cancelled by user" }
+				: undefined);
+		if (cancellation) {
+			await this._finishContextTransitionCancellation(transition, phase, cancellation.source, cancellation.reason);
+			return;
+		}
+		const error = runError instanceof Error ? runError : new Error("Context transition ended before completion");
+		const failurePhase = state === "continuing" ? "provider_stream" : "application";
+		this._setContextTransitionState({
+			state: "failed",
+			id: transition.request.id,
+			phase: failurePhase,
+			error: error.message,
+		});
+		await this._reportContextTransitionOutcome({
+			status: "failed",
+			phase: failurePhase,
+			error,
+			signalAborted: transition.abortController.signal.aborted,
+		});
+		this._activeContextTransition = undefined;
+	}
+
+	private async _handlePostAgentRun(): Promise<"ordinary" | "continue" | "terminate"> {
 		const message = this._lastAssistantMessage;
+		if (
+			this._contextTransitionState.state === "continuing" &&
+			!this._agentRunAbortRequested &&
+			!this._activeContextTransition?.cancellation &&
+			message &&
+			this._isRetryableError(message) &&
+			(await this._prepareRetry(message))
+		) {
+			this._lastAssistantMessage = undefined;
+			return this._agentRunAbortRequested ? "terminate" : "continue";
+		}
+		const transitionDecision = await this._advanceContextTransition();
+		if (transitionDecision !== undefined) {
+			this._lastAssistantMessage = undefined;
+			if (this._contextTransitionState.state === "cancelled" || this._agentRunAbortRequested) return "terminate";
+			return transitionDecision ? "continue" : "ordinary";
+		}
 		this._lastAssistantMessage = undefined;
 		if (this._agentRunAbortRequested) {
 			this._finishCancelledRetry();
-			return false;
+			return "terminate";
 		}
-		if (!message) return this.agent.hasQueuedMessages();
+		if (!message) return this.agent.hasQueuedMessages() ? "continue" : "ordinary";
 
 		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = message;
-			return !this._agentRunAbortRequested;
+			return this._agentRunAbortRequested ? "terminate" : "continue";
 		}
 		if (this._agentRunAbortRequested) {
 			this._finishCancelledRetry();
-			return false;
+			return "terminate";
 		}
-
 		if (message.stopReason === "error" && this._retryAttempt > 0) {
 			this._emit({
 				type: "auto_retry_end",
@@ -2314,14 +2795,12 @@ export class AgentSession {
 			});
 			this._retryAttempt = 0;
 		}
-
 		if (await this._checkCompaction(message)) {
-			return !this._agentRunAbortRequested;
+			return this._agentRunAbortRequested ? "terminate" : "continue";
 		}
-
 		// The low-level loop drains both queues before agent_end. Messages queued by
 		// agent_end handlers require a fresh run before pre-settlement handlers fire.
-		return !this._agentRunAbortRequested && this.agent.hasQueuedMessages();
+		return !this._agentRunAbortRequested && this.agent.hasQueuedMessages() ? "continue" : "ordinary";
 	}
 
 	private async _runBeforeSettleBoundary(): Promise<boolean> {
@@ -2905,15 +3384,20 @@ export class AgentSession {
 
 	/**
 	 * Abort current operation and wait for agent to become idle.
+	 * @param source Provenance for host-owned lifecycle cancellation. Defaults to an explicit user abort.
 	 */
-	async abort(): Promise<void> {
-		if (this._isAgentRunActive) {
-			this._agentRunAbortRequested = true;
-		}
+	async abort(source: AgentSessionAbortSource = "user"): Promise<void> {
+		if (this._isAgentRunActive) this._agentRunAbortRequested = true;
 		this.abortRetry();
 		this.abortCompaction();
 		this.abortBranchSummary();
 		if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
+		this._cancelActiveContextTransition(
+			source,
+			source === "parent_shutdown"
+				? "Context transition cancelled by parent shutdown"
+				: "Context transition cancelled by user",
+		);
 		this.agent.abort();
 		await this.waitForIdle();
 	}
@@ -3872,6 +4356,7 @@ export class AgentSession {
 						});
 					});
 				},
+				requestContextTransition: (request) => this._requestContextTransition(request),
 				appendEntry: (customType, data) => {
 					const entryId = this.sessionManager.appendCustomEntry(customType, data);
 					const entry = this.sessionManager.getEntry(entryId);
@@ -3924,7 +4409,7 @@ export class AgentSession {
 						this._extensionAbortHandler();
 						return;
 					}
-					void this.abort();
+					this.agent.abort();
 				},
 				hasPendingMessages: () => this.pendingMessageCount > 0,
 				shutdown: () => {

@@ -59,6 +59,12 @@ export type {
 	ContextEvent,
 	// Event Results
 	ContextEventResult,
+	ContextTransitionApplicationContext,
+	ContextTransitionApplicationResult,
+	ContextTransitionCancellationSource,
+	ContextTransitionOutcome,
+	ContextTransitionRequest,
+	ContextTransitionReservation,
 	ContextUsage,
 	ContextWithSystemEvent,
 	CustomEntryDraft,

@@ -593,6 +593,56 @@ describe("createProvider", () => {
 		expect(calls).toEqual(["a:model-a", "b:model-b"]);
 	});
 
+	it("preserves request-signal provenance when a model API implementation is missing", async () => {
+		const provider = createProvider({
+			id: "mixed",
+			auth: { apiKey: { name: "Test", resolve: async () => ({ auth: {} }) } },
+			models: [testModel("api-a", "model-a")],
+			api: { "api-a": recordingStreams("a", []) },
+		});
+		const controller = new AbortController();
+		controller.abort("parent shutdown");
+
+		const message = await provider
+			.streamSimple(testModel("api-missing", "model-missing"), context, { signal: controller.signal })
+			.result();
+
+		expect(message.diagnostics?.[0]).toMatchObject({
+			type: "request_setup_failure",
+			details: {
+				signalAborted: true,
+				abortSource: "request_signal",
+				signalReason: "parent shutdown",
+			},
+		});
+	});
+
+	it("preserves a known non-aborted signal for unsupported deferred dispatch", async () => {
+		const supported = recordingStreams("a", []);
+		supported.fetchDeferred = (model) => supported.streamSimple(model, context);
+		const provider = createProvider({
+			id: "mixed",
+			auth: { apiKey: { name: "Test", resolve: async () => ({ auth: {} }) } },
+			models: [testModel("api-a", "model-a"), testModel("api-b", "model-b")],
+			api: { "api-a": supported, "api-b": recordingStreams("b", []) },
+		});
+		const model = testModel("api-b", "model-b");
+		const handle: DeferredHandle = {
+			provider: model.provider,
+			modelId: model.id,
+			api: model.api,
+			id: "response-unsupported",
+		};
+		const signal = new AbortController().signal;
+
+		const message = await provider.fetchDeferred!(model, handle, { signal }).result();
+
+		expect(message.diagnostics?.[0]).toMatchObject({
+			type: "request_setup_failure",
+			details: { signalAborted: false, abortSource: "setup_operation" },
+		});
+	});
+
 	it("merges provider-resolved env into stream options", async () => {
 		let capturedEnv: Record<string, string> | undefined;
 		let capturedApiKey: string | undefined;

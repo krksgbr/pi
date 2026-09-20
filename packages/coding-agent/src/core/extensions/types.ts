@@ -19,6 +19,7 @@ import type {
 } from "@earendil-works/pi-agent-core";
 import type {
 	Api,
+	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream,
 	ClassifierApi,
@@ -1835,6 +1836,9 @@ export interface ExtensionAPI {
 		options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
 	): void;
 
+	/** Reserve the next safe agent boundary for one host-owned context replacement and continuation. */
+	requestContextTransition(request: ContextTransitionRequest): ContextTransitionReservation;
+
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
 
@@ -2174,6 +2178,61 @@ export interface ExtensionShortcut {
 
 type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 
+export type ContextTransitionCancellationSource =
+	| "user"
+	| "parent_shutdown"
+	| "stale_revision"
+	| "application"
+	| "continuation";
+
+export type ContextTransitionApplicationResult =
+	| { status: "applied" }
+	| {
+			status: "cancelled";
+			reason: string;
+			source: "stale_revision" | "application";
+	  };
+
+export type ContextTransitionOutcome =
+	| { status: "completed" }
+	| {
+			status: "cancelled";
+			reason: string;
+			phase: "quiescing" | "application" | "continuation";
+			source: ContextTransitionCancellationSource;
+	  }
+	| {
+			status: "failed";
+			phase: "application" | "request_setup" | "provider_stream";
+			error: Error;
+			signalAborted: boolean;
+			diagnostics?: AssistantMessage["diagnostics"];
+	  };
+
+export interface ContextTransitionApplicationContext {
+	readonly signal: AbortSignal;
+	/** Host-owned source boundary committed immediately after the reserving tool result. */
+	readonly sourceLeafId: string | null;
+	/**
+	 * Atomically create and activate a replacement branch. AgentSession verifies the
+	 * source revision before invoking createReplacement and owns rollback on failure.
+	 */
+	commit(createReplacement: () => string | Promise<string>): Promise<ContextTransitionApplicationResult>;
+}
+
+export interface ContextTransitionRequest {
+	readonly id: string;
+	readonly apply: (context: ContextTransitionApplicationContext) => Promise<ContextTransitionApplicationResult>;
+	readonly continuation: Pick<CustomMessage, "customType" | "content" | "display" | "details">;
+	readonly onOutcome?: (outcome: ContextTransitionOutcome) => void | Promise<void>;
+}
+
+export type ContextTransitionReservation =
+	| { accepted: true }
+	| { accepted: false; reason: "already_reserved" | "mixed_tool_batch" | "not_running"; message: string };
+
+export type RequestContextTransitionHandler = (request: ContextTransitionRequest) => ContextTransitionReservation;
+
 export type SendMessageHandler = <T = unknown>(
 	message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
@@ -2285,6 +2344,7 @@ export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
 	submitMessage: ExtensionAPI["submitMessage"];
 	sendUserMessage: SendUserMessageHandler;
+	requestContextTransition: RequestContextTransitionHandler;
 	appendEntry: AppendEntryHandler;
 	appendUsage: AppendUsageHandler;
 	setSessionName: SetSessionNameHandler;
