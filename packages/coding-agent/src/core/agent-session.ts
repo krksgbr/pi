@@ -2670,20 +2670,7 @@ export class AgentSession {
 			await this._checkCompaction(lastAssistant, false);
 		}
 
-		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
-		const result = await this._extensionRunner.emitBeforeAgentStart(
-			trigger,
-			this._currentBaseSystemPromptOptions(),
-			this._resourceLoader.isSkillsDisabled?.() ?? false,
-			this._resourceLoader.isContextFilesDisabled?.() ?? false,
-		);
-		// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
-		// which updates the live loadout instead. An explicit edit wins; otherwise the live
-		// loadout is authoritative, so a setActiveTools() call is not undone here.
-		const handlerEditedTools =
-			result.systemPromptOptions.selectedTools.length !== selectedToolsBefore.length ||
-			result.systemPromptOptions.selectedTools.some((name, index) => name !== selectedToolsBefore[index]);
-		if (!handlerEditedTools) result.systemPromptOptions.selectedTools = this.getActiveToolNames();
+		const result = await this._resolveBeforeAgentStart(trigger);
 
 		const messages: AgentMessage[] = [];
 		if (trigger.messageType === "custom") {
@@ -2983,6 +2970,31 @@ export class AgentSession {
 			await this._queueSteer(text, images);
 		}
 		options.preflightResult?.("queued");
+	}
+
+	/**
+	 * Resolve the next run's prompt without applying the returned messages/options or starting a turn.
+	 * Handlers still run and may explicitly mutate the live session through their context.
+	 */
+	async previewSystemPrompt(): Promise<string> {
+		const result = await this._resolveBeforeAgentStart({ messageType: "user", prompt: "" });
+		return buildSystemPrompt(result.systemPromptOptions);
+	}
+
+	private async _resolveBeforeAgentStart(trigger: BeforeAgentStartTrigger) {
+		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
+		const result = await this._extensionRunner.emitBeforeAgentStart(
+			trigger,
+			this._currentBaseSystemPromptOptions(),
+			this._resourceLoader.isSkillsDisabled?.() ?? false,
+			this._resourceLoader.isContextFilesDisabled?.() ?? false,
+		);
+		// Explicit option edits win; otherwise setActiveTools() changes to the live loadout win.
+		const handlerEditedTools =
+			result.systemPromptOptions.selectedTools.length !== selectedToolsBefore.length ||
+			result.systemPromptOptions.selectedTools.some((name, index) => name !== selectedToolsBefore[index]);
+		if (!handlerEditedTools) result.systemPromptOptions.selectedTools = this.getActiveToolNames();
+		return result;
 	}
 
 	/**
@@ -4429,6 +4441,7 @@ export class AgentSession {
 				},
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
+				previewSystemPrompt: () => this.previewSystemPrompt(),
 				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
 				getCallableTools: () => this._getCallableTools(),
 			},

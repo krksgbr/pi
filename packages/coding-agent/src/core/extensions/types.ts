@@ -435,6 +435,9 @@ export interface ExtensionCommandContext extends ExtensionContext {
 	/** Get the current base system-prompt construction options. */
 	getSystemPromptOptions(): BuildSystemPromptOptions;
 
+	/** Get the system prompt the next agent run would use, without starting one. */
+	previewSystemPrompt(): Promise<string>;
+
 	/** Wait for the agent to finish streaming */
 	waitForIdle(): Promise<void>;
 
@@ -2391,6 +2394,7 @@ export interface ExtensionContextActions {
 	) => Promise<AgentToolCallOutcome>;
 	/** Backs `ExtensionToolContext.tools`. */
 	getCallableTools?: () => readonly AgentTool[];
+	previewSystemPrompt?: () => Promise<string>;
 }
 
 /**

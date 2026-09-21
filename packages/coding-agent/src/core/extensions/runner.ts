@@ -388,6 +388,7 @@ export class ExtensionRunner {
 	private getCallableToolsFn: () => readonly AgentTool[] = () => [];
 	/** Registered MCP servers already reported as unhandled. */
 	private readonly reportedMcpServers = new Set<string>();
+	private previewSystemPromptFn: (() => Promise<string>) | undefined;
 	private newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
 	private forkHandler: ForkHandler = async () => ({ cancelled: false });
 	private navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
@@ -471,6 +472,7 @@ export class ExtensionRunner {
 			contextActions.getSystemPromptOptions ?? (() => normalizeBuildSystemPromptOptions({ cwd: this.cwd }));
 		this.executeToolFn = contextActions.executeTool;
 		this.getCallableToolsFn = contextActions.getCallableTools ?? (() => []);
+		this.previewSystemPromptFn = contextActions.previewSystemPrompt;
 
 		// Servers registered from now on reach the extension that connects them right away. Servers
 		// registered during loading are read on session_start.
@@ -1044,6 +1046,13 @@ export class ExtensionRunner {
 		context.getSystemPromptOptions = () => {
 			this.assertActive();
 			return this.getSystemPromptOptionsFn();
+		};
+		context.previewSystemPrompt = () => {
+			this.assertActive();
+			if (!this.previewSystemPromptFn) {
+				throw new Error("previewSystemPrompt is not available in this context");
+			}
+			return this.previewSystemPromptFn();
 		};
 		context.waitForIdle = () => {
 			this.assertActive();
