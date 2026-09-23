@@ -1339,6 +1339,33 @@ export class AgentSession {
 		}
 	}
 
+	/**
+	 * Storage entries are not conversation revisions: extensions persist bookkeeping
+	 * in the same tree. Accept only a passive descendant path back to the exact
+	 * reserved source, never a different branch or an entry that changes context.
+	 * Walk just that tail, not the entire (potentially very large) conversation.
+	 */
+	private _contextTransitionSourceChange(sourceLeafId: string | null): string | undefined {
+		let currentId = this.sessionManager.getLeafId();
+		while (currentId !== sourceLeafId) {
+			if (currentId === null) return `Source entry ${sourceLeafId} is no longer on the active branch`;
+			const entry = this.sessionManager.getEntry(currentId);
+			if (!entry) return `Active entry ${currentId} was not found`;
+			switch (entry.type) {
+				case "custom":
+				case "label":
+				case "session_info":
+				case "model_change":
+				case "thinking_level_change":
+					currentId = entry.parentId;
+					break;
+				default:
+					return `Expected source ${sourceLeafId ?? "root"}; encountered ${entry.type} entry ${entry.id}`;
+			}
+		}
+		return undefined;
+	}
+
 	private async _restoreContextTransitionLeaf(originalLeafId: string | null): Promise<void> {
 		const oldLeafId = this.sessionManager.getLeafId();
 		if (oldLeafId !== originalLeafId) {
@@ -1372,14 +1399,13 @@ export class AgentSession {
 		) {
 			return "The reserving tool result no longer matches its persisted source boundary";
 		}
-		if (this.sessionManager.getLeafId() !== source.leafId)
-			return "Conversation advanced after the reserving tool result";
-		return undefined;
+		const sourceChange = this._contextTransitionSourceChange(source.leafId);
+		return sourceChange ? `Conversation changed after the reserving tool result: ${sourceChange}` : undefined;
 	}
 
 	private async _commitContextTransitionReplacement(
 		transition: ActiveContextTransition,
-		createReplacement: () => string | Promise<string>,
+		createReplacement: () => string,
 	): Promise<ContextTransitionApplicationResult> {
 		if (transition.commitStarted) {
 			return {
@@ -1390,15 +1416,22 @@ export class AgentSession {
 		}
 		transition.commitStarted = true;
 
-		const sourceLeafId = transition.sourceBoundary?.leafId ?? null;
 		const staleReason = this._contextTransitionStaleReason(transition);
 		if (staleReason) {
 			return { status: "cancelled", source: "stale_revision", reason: staleReason };
 		}
 
+		// Roll back to the validated storage leaf, including passive writes since the
+		// tool result, rather than abandoning their branch if replacement fails.
+		const sourceLeafId = this.sessionManager.getLeafId();
 		try {
 			transition.abortController.signal.throwIfAborted();
-			const targetId = await createReplacement();
+			const targetId = createReplacement();
+			if (typeof targetId !== "string") {
+				throw new TypeError(
+					"Context transition createReplacement must return a session entry ID synchronously; prepare asynchronous work in request.apply before commit",
+				);
+			}
 			transition.abortController.signal.throwIfAborted();
 			const targetEntry = this.sessionManager.getEntry(targetId);
 			if (!targetEntry) throw new Error(`Context transition replacement entry ${targetId} was not found`);
@@ -1489,7 +1522,7 @@ export class AgentSession {
 					signalAborted: false,
 				});
 				this._activeContextTransition = undefined;
-				return this.agent.hasQueuedMessages();
+				return false;
 			}
 			if (message.stopReason === "error") {
 				const phase = this._assistantFailurePhase(message);
@@ -1508,7 +1541,7 @@ export class AgentSession {
 					diagnostics: message.diagnostics,
 				});
 				this._activeContextTransition = undefined;
-				return this.agent.hasQueuedMessages();
+				return false;
 			}
 			this._setContextTransitionState({ state: "completed", id: transition.request.id });
 			await this._reportContextTransitionOutcome({ status: "completed" });
@@ -1597,7 +1630,7 @@ export class AgentSession {
 				signalAborted: transition.abortController.signal.aborted,
 			});
 			this._activeContextTransition = undefined;
-			return this.agent.hasQueuedMessages();
+			return false;
 		}
 	}
 
@@ -1826,8 +1859,11 @@ export class AgentSession {
 				this._contextTransitionState.state === "requested" &&
 				event.message.role === "toolResult" &&
 				event.message.toolCallId === transition.request.id;
-			if (capturesTransitionSource && this.sessionManager.getLeafId() !== transition.reservedLeafId) {
-				transition.sourceRevisionInvalid = "Conversation advanced before the reserving tool result was committed";
+			if (capturesTransitionSource) {
+				const sourceChange = this._contextTransitionSourceChange(transition.reservedLeafId);
+				if (sourceChange) {
+					transition.sourceRevisionInvalid = `Conversation changed before the reserving tool result was committed: ${sourceChange}`;
+				}
 			}
 			// Check if this is a custom message from extensions
 			if (event.message.role === "custom") {
@@ -2754,7 +2790,12 @@ export class AgentSession {
 		const transitionDecision = await this._advanceContextTransition();
 		if (transitionDecision !== undefined) {
 			this._lastAssistantMessage = undefined;
-			if (this._contextTransitionState.state === "cancelled" || this._agentRunAbortRequested) return "terminate";
+			if (this._agentRunAbortRequested) return "terminate";
+			this._finishFailedRetry(message);
+			// Failed and cancelled transitions end this logical execution; queued input
+			// remains available for an explicit later prompt, not before-settle continuation.
+			if (this._contextTransitionState.state === "cancelled" || this._contextTransitionState.state === "failed")
+				return "terminate";
 			return transitionDecision ? "continue" : "ordinary";
 		}
 		this._lastAssistantMessage = undefined;
@@ -2773,15 +2814,7 @@ export class AgentSession {
 			this._finishCancelledRetry();
 			return "terminate";
 		}
-		if (message.stopReason === "error" && this._retryAttempt > 0) {
-			this._emit({
-				type: "auto_retry_end",
-				success: false,
-				attempt: this._retryAttempt,
-				finalError: message.errorMessage,
-			});
-			this._retryAttempt = 0;
-		}
+		this._finishFailedRetry(message);
 		if (await this._checkCompaction(message)) {
 			return this._agentRunAbortRequested ? "terminate" : "continue";
 		}
@@ -4421,7 +4454,7 @@ export class AgentSession {
 						this._extensionAbortHandler();
 						return;
 					}
-					this.agent.abort();
+					void this.abort();
 				},
 				hasPendingMessages: () => this.pendingMessageCount > 0,
 				shutdown: () => {
@@ -4722,6 +4755,17 @@ export class AgentSession {
 				this._emit({ type: "summarization_retry_finished" });
 			},
 		};
+	}
+
+	private _finishFailedRetry(message: AssistantMessage | undefined): void {
+		if (message?.stopReason !== "error" || this._retryAttempt === 0) return;
+		this._emit({
+			type: "auto_retry_end",
+			success: false,
+			attempt: this._retryAttempt,
+			finalError: message.errorMessage,
+		});
+		this._retryAttempt = 0;
 	}
 
 	private _finishCancelledRetry(): void {

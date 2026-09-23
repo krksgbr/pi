@@ -2217,10 +2217,11 @@ export interface ContextTransitionApplicationContext {
 	/** Host-owned source boundary committed immediately after the reserving tool result. */
 	readonly sourceLeafId: string | null;
 	/**
-	 * Atomically create and activate a replacement branch. AgentSession verifies the
-	 * source revision before invoking createReplacement and owns rollback on failure.
+	 * Synchronously create and activate a replacement branch. Do asynchronous preparation
+	 * in request.apply before commit; AgentSession then validates the source revision and
+	 * owns rollback on failure. The commit result remains async for lifecycle notifications.
 	 */
-	commit(createReplacement: () => string | Promise<string>): Promise<ContextTransitionApplicationResult>;
+	commit(createReplacement: () => string): Promise<ContextTransitionApplicationResult>;
 }
 
 export interface ContextTransitionRequest {
