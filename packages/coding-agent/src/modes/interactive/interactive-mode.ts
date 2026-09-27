@@ -3135,6 +3135,7 @@ export class InteractiveMode {
 	/**
 	 * Set a custom editor component from an extension.
 	 * Pass undefined to restore the default editor.
+	 * During an extension dialog, its component owns the editor container until it restores the current editor.
 	 */
 	private setCustomEditorComponent(factory: EditorFactory | undefined): void {
 		this.editorComponentFactory = factory;
