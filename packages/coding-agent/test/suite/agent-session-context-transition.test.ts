@@ -15,7 +15,7 @@ type TransitionHooks = {
 	readonly prepare?: (context: ContextTransitionApplicationContext, harness: Harness) => Promise<void>;
 	readonly createReplacement?: (context: ContextTransitionApplicationContext, harness: Harness) => string | undefined;
 	readonly afterReservation?: (pi: ExtensionAPI, reservation: ContextTransitionReservation) => void;
-	readonly onOutcome?: (outcome: ContextTransitionOutcome) => void;
+	readonly onOutcome?: (outcome: ContextTransitionOutcome, context: ExtensionContext) => void;
 };
 
 type AsyncReplacementIsAllowed = (() => Promise<string>) extends Parameters<
@@ -154,6 +154,67 @@ describe("AgentSession context transitions", () => {
 
 	afterEach(() => {
 		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	});
+
+	it("passes fresh live contexts to deferred application and outcome callbacks", async () => {
+		const contexts: ExtensionContext[] = [];
+		const phases: string[] = [];
+		const harness = registerHarness(
+			await createHarness({
+				extensionFactories: [
+					(pi) => {
+						pi.registerTool({
+							name: "replace_context",
+							label: "Replace context",
+							description: "Check callback contexts",
+							parameters: Type.Object({}),
+							execute: async (_id, _params, _signal, _update, original) => {
+								contexts.push(original);
+								phases.push("tool");
+								const reservation = pi.requestContextTransition({
+									id: _id,
+									continuation: { customType: "test", content: "continue", display: false },
+									apply: (application, current) => {
+										contexts.push(current);
+										phases.push("apply");
+										return application.commit(() => {
+											const first = current.sessionManager.getBranch()[0]?.id;
+											if (!first) throw new Error("Missing branch target");
+											return contextHarness(current.sessionManager).sessionManager.branchWithSummary(
+												first,
+												"fresh context summary",
+											);
+										});
+									},
+									onOutcome: (outcome, current) => {
+										contexts.push(current);
+										phases.push(outcome.status);
+									},
+								});
+								if (!reservation.accepted) throw new Error(`Transition rejected: ${reservation.reason}`);
+								return { content: [{ type: "text", text: "reserved" }], details: reservation, terminate: true };
+							},
+						});
+					},
+				],
+			}),
+		);
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("replace_context", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("continued"),
+		]);
+		await harness.session.prompt("start");
+		expect(phases).toEqual(["tool", "apply", "completed"]);
+		expect(contexts).toHaveLength(3);
+		expect(contexts[1]).not.toBe(contexts[0]);
+		expect(contexts[2]).not.toBe(contexts[1]);
+		expect(contexts.map((ctx) => ctx.sessionManager.getSessionId())).toEqual([
+			harness.session.sessionId,
+			harness.session.sessionId,
+			harness.session.sessionId,
+		]);
+		expect(harness.sessionManager.getBranch().some((entry) => entry.type === "branch_summary")).toBe(true);
 	});
 
 	it.each(["tool_result", "tool_execution_end", "message_end", "turn_end", "agent_end"] as const)(

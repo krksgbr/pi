@@ -2225,10 +2225,15 @@ export interface ContextTransitionApplicationContext {
 }
 
 export interface ContextTransitionRequest {
+	/** The reserving tool call's id; the host pairs it with the persisted tool result. */
 	readonly id: string;
-	readonly apply: (context: ContextTransitionApplicationContext) => Promise<ContextTransitionApplicationResult>;
+	/** Deferred callbacks receive a fresh live context, not the reserving tool's context. */
+	readonly apply: (
+		context: ContextTransitionApplicationContext,
+		ctx: ExtensionContext,
+	) => Promise<ContextTransitionApplicationResult>;
 	readonly continuation: Pick<CustomMessage, "customType" | "content" | "display" | "details">;
-	readonly onOutcome?: (outcome: ContextTransitionOutcome) => void | Promise<void>;
+	readonly onOutcome?: (outcome: ContextTransitionOutcome, ctx: ExtensionContext) => void | Promise<void>;
 }
 
 export type ContextTransitionReservation =

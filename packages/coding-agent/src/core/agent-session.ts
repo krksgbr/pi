@@ -1306,7 +1306,7 @@ export class AgentSession {
 			outcome,
 		});
 		try {
-			await transition.request.onOutcome?.(outcome);
+			await transition.request.onOutcome?.(outcome, this._extensionRunner.createContext());
 		} catch (error) {
 			this._extensionRunner.emitError({
 				extensionPath: "<context-transition>",
@@ -1577,11 +1577,14 @@ export class AgentSession {
 			return this._finishContextTransitionCancellation(transition, "application", "stale_revision", staleReason);
 		}
 		try {
-			const result = await transition.request.apply({
-				signal: transition.abortController.signal,
-				sourceLeafId,
-				commit: (createReplacement) => this._commitContextTransitionReplacement(transition, createReplacement),
-			});
+			const result = await transition.request.apply(
+				{
+					signal: transition.abortController.signal,
+					sourceLeafId,
+					commit: (createReplacement) => this._commitContextTransitionReplacement(transition, createReplacement),
+				},
+				this._extensionRunner.createContext(),
+			);
 			const cancellationDuringApplication = this._contextTransitionCancellation(transition);
 			if (cancellationDuringApplication) {
 				return this._finishContextTransitionCancellation(
