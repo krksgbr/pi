@@ -644,6 +644,7 @@ if (process.platform !== "win32") fs.chmodSync(piPath, 0o755);
 		);
 
 		const list = selector.getResourceList();
+		for (const character of "builtin:llama.cpp") list.handleInput(character);
 		initTheme("dark");
 		expect(list.render(80).join("\n")).toContain("Built-in");
 		expect(list.render(80).join("\n")).toContain("llama.cpp");
@@ -676,6 +677,7 @@ if (process.platform !== "win32") fs.chmodSync(piPath, 0o755);
 		);
 
 		const list = selector.getResourceList();
+		for (const character of "builtin:mcp") list.handleInput(character);
 		list.handleInput(" ");
 		expect(settingsManager.getProjectSettings().extensions).toEqual(["+builtin:mcp"]);
 		list.handleInput(" ");
