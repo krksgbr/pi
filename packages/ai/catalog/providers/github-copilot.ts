@@ -34,6 +34,7 @@ const EXTENDED_CONTEXT_MODEL_IDS = new Set([
 	"gpt-6-astra",
 	"gpt-6-luna",
 	"gpt-6-sol",
+	"gpt-6.1-sol",
 ]);
 
 const EAGER_TOOL_INPUT_STREAMING_UNSUPPORTED_MODEL_IDS = new Set([
