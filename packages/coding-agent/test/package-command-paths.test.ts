@@ -122,6 +122,41 @@ if (process.platform !== "win32") fs.chmodSync(piPath, 0o755);
 		expect(await handlePackageCommand(args)).toBe(true);
 	}
 
+	function prepareSourceOwnerInstall(ownerExitCode = 0): string {
+		const recordPath = join(tempDir, "source-owner-args.json");
+		const selfPackageDir = join(tempDir, "source-owner", "packages", "coding-agent");
+		const entrypoint = join(selfPackageDir, "dist", "cli.js");
+		const ownerScript = join(tempDir, "source-owner", "owner.mjs");
+		mkdirSync(join(selfPackageDir, "dist"), { recursive: true });
+		writeFileSync(entrypoint, "");
+		writeFileSync(
+			join(selfPackageDir, "package.json"),
+			JSON.stringify({
+				name: PACKAGE_NAME,
+				version: VERSION,
+				piConfig: { selfUpdateScript: "../../owner.mjs" },
+			}),
+		);
+		writeFileSync(
+			ownerScript,
+			`import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(process.argv.slice(2))); process.exit(${ownerExitCode});`,
+		);
+		process.env.PI_PACKAGE_DIR = selfPackageDir;
+		process.argv[1] = entrypoint;
+		return recordPath;
+	}
+
+	function prepareNonSourceOwnedInstall(): string {
+		const selfPackageDir = join(tempDir, "npm-install", "node_modules", ...PACKAGE_NAME.split("/"));
+		const entrypoint = join(selfPackageDir, "dist", "cli.js");
+		mkdirSync(join(selfPackageDir, "dist"), { recursive: true });
+		writeFileSync(entrypoint, "");
+		writeFileSync(join(selfPackageDir, "package.json"), JSON.stringify({ name: PACKAGE_NAME, version: VERSION }));
+		process.env.PI_PACKAGE_DIR = selfPackageDir;
+		process.argv[1] = entrypoint;
+		return selfPackageDir;
+	}
+
 	function extensionPaths(
 		packageRoot: string,
 		source: string,
@@ -807,6 +842,135 @@ if (process.platform !== "win32") fs.chmodSync(piPath, 0o755);
 		expect(stderr).not.toContain("If this keeps failing");
 		expect(stderr).not.toContain("exited with code 23");
 	});
+
+	it("stages the latest source-owned update without a release lookup", async () => {
+		const recordPath = prepareSourceOwnerInstall();
+		const fetchMock = vi.fn(async () => Response.json({ version: VERSION }));
+		vi.stubGlobal("fetch", fetchMock);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await expect(runPackageCommandDirectly(["update", "--stage"])).resolves.toBeUndefined();
+
+		expect(JSON.parse(readFileSync(recordPath, "utf8")) as string[]).toEqual(["--stage"]);
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(errorSpy).not.toHaveBeenCalled();
+		const stdout = logSpy.mock.calls.map(([message]) => String(message)).join("\n");
+		expect(stdout).not.toContain("already up to date");
+		expect(stdout).not.toContain("Updated pi from");
+		expect(process.exitCode).toBeUndefined();
+	});
+
+	it("stages an exact source-owned version without a release lookup", async () => {
+		const recordPath = prepareSourceOwnerInstall();
+		const fetchMock = vi.fn(async () => Response.json({ version: VERSION }));
+		vi.stubGlobal("fetch", fetchMock);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await expect(runPackageCommandDirectly(["update", "--stage", "1.2.3"])).resolves.toBeUndefined();
+
+		expect(JSON.parse(readFileSync(recordPath, "utf8")) as string[]).toEqual(["--stage", "1.2.3"]);
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(errorSpy).not.toHaveBeenCalled();
+		expect(process.exitCode).toBeUndefined();
+	});
+
+	it("installs a staged source-owned update and preserves the owner exit code", async () => {
+		const recordPath = prepareSourceOwnerInstall(23);
+		const fetchMock = vi.fn(async () => Response.json({ version: VERSION }));
+		vi.stubGlobal("fetch", fetchMock);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await expect(runPackageCommandDirectly(["update", "--install"])).resolves.toBeUndefined();
+
+		expect(JSON.parse(readFileSync(recordPath, "utf8")) as string[]).toEqual(["--install"]);
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(errorSpy).not.toHaveBeenCalled();
+		const stdout = logSpy.mock.calls.map(([message]) => String(message)).join("\n");
+		expect(stdout).not.toContain("Updated pi from");
+		expect(process.exitCode).toBe(23);
+	});
+
+	it("rejects source-owned stage and install combinations before invoking the owner", async () => {
+		const recordPath = prepareSourceOwnerInstall();
+		const fetchMock = vi.fn(async () => Response.json({ version: VERSION }));
+		vi.stubGlobal("fetch", fetchMock);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const cases = [
+			["update", "--stage", "--install"],
+			["update", "--stage", "--all"],
+			["update", "--stage", "--self"],
+			["update", "--install", "--force"],
+			["update", "--install", "1.2.3"],
+			["update", "--stage", "1.2.3", "1.2.4"],
+			["update", "--stage", "v1.2.3"],
+			["update", "--stage", `${PACKAGE_NAME}@1.2.3`],
+		];
+
+		for (const args of cases) {
+			process.exitCode = undefined;
+			await expect(runPackageCommandDirectly(args)).resolves.toBeUndefined();
+			expect(process.exitCode).toBe(1);
+			expect(existsSync(recordPath)).toBe(false);
+		}
+
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(errorSpy).toHaveBeenCalled();
+	});
+
+	it("fails descriptively when a staged update targets a non-source-owned installation", async () => {
+		prepareNonSourceOwnedInstall();
+		const fetchMock = vi.fn(async () => Response.json({ version: VERSION }));
+		vi.stubGlobal("fetch", fetchMock);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await expect(runPackageCommandDirectly(["update", "--stage"])).resolves.toBeUndefined();
+
+		const stderr = errorSpy.mock.calls.map(([message]) => String(message)).join("\n");
+		expect(stderr).toContain("not supported for this installation");
+		expect(stderr).toContain("selfUpdateScript");
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(process.exitCode).toBe(1);
+	});
+
+	it("reports a missing source update owner for --install", async () => {
+		const selfPackageDir = prepareNonSourceOwnedInstall();
+		writeFileSync(
+			join(selfPackageDir, "package.json"),
+			JSON.stringify({
+				name: PACKAGE_NAME,
+				version: VERSION,
+				piConfig: { selfUpdateScript: "../../missing-owner.mjs" },
+			}),
+		);
+		const fetchMock = vi.fn(async () => Response.json({ version: VERSION }));
+		vi.stubGlobal("fetch", fetchMock);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await expect(runPackageCommandDirectly(["update", "--install"])).resolves.toBeUndefined();
+
+		const stderr = errorSpy.mock.calls.map(([message]) => String(message)).join("\n");
+		expect(stderr).toContain("configured source update owner does not exist");
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(process.exitCode).toBe(1);
+	});
+
+	it("documents source-owned stage and install options in update help", async () => {
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		try {
+			await expect(main(["update", "--help"])).resolves.toBeUndefined();
+
+			const stdout = logSpy.mock.calls.map(([message]) => String(message)).join("\n");
+			expect(stdout).toContain("--stage [version]");
+			expect(stdout).toContain("--install");
+			expect(process.exitCode).toBeUndefined();
+		} finally {
+			logSpy.mockRestore();
+		}
+	});
+
 	it("updates installer-managed Pi through a staged immutable release", async () => {
 		const targetVersion = getNewerPatchVersion();
 		const { managedRoot, npmRecordPath } = prepareManagedInstall(targetVersion);

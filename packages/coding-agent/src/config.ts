@@ -45,7 +45,7 @@ interface PackageManagerSelfUpdateCommand extends SelfUpdateCommandStep {
 	steps?: SelfUpdateCommandStep[];
 }
 
-interface SourceOwnerSelfUpdateCommand extends SelfUpdateCommandStep {
+export interface SourceOwnerSelfUpdateCommand extends SelfUpdateCommandStep {
 	kind: "source-owner";
 }
 
@@ -294,12 +294,23 @@ function getPathComparisonCandidates(path: string): string[] {
 	);
 }
 
-const VERSIONED_PACKAGE_SPEC = /@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const EXACT_VERSION_PATTERN = String.raw`\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?`;
+const EXACT_VERSION = new RegExp(`^${EXACT_VERSION_PATTERN}$`);
+const VERSIONED_PACKAGE_SPEC = new RegExp(`@${EXACT_VERSION_PATTERN}$`);
 
-type SourceOwnerResolution =
+/** Whether the value is an exact semantic version such as `1.2.3` or `1.2.3-rc.1`. */
+export function isExactVersion(value: string): boolean {
+	return EXACT_VERSION.test(value);
+}
+
+export type SourceOwnerUpdateCommandResolution =
 	| { kind: "not-configured" }
 	| { kind: "unavailable"; instruction: string }
 	| { kind: "ready"; command: SourceOwnerSelfUpdateCommand };
+
+type SourceOwnerInvocation =
+	| { kind: "package-spec"; packageSpec: string }
+	| { kind: "owner-args"; args: readonly string[] };
 
 function readActivePackageJson(): PackageJson | undefined {
 	try {
@@ -311,7 +322,7 @@ function readActivePackageJson(): PackageJson | undefined {
 	}
 }
 
-function resolveSourceOwnerSelfUpdate(updatePackageTarget: SelfUpdatePackageTarget): SourceOwnerResolution {
+function resolveSourceOwnerCommand(invocation: SourceOwnerInvocation): SourceOwnerUpdateCommandResolution {
 	const configuredScript = readActivePackageJson()?.piConfig?.selfUpdateScript;
 	if (configuredScript === undefined) return { kind: "not-configured" };
 	if (typeof configuredScript !== "string" || configuredScript.trim() === "") {
@@ -321,15 +332,21 @@ function resolveSourceOwnerSelfUpdate(updatePackageTarget: SelfUpdatePackageTarg
 		};
 	}
 
+	let ownerArgs: readonly string[];
+	if (invocation.kind === "package-spec") {
+		if (!VERSIONED_PACKAGE_SPEC.test(invocation.packageSpec)) {
+			return {
+				kind: "unavailable",
+				instruction: `The configured source owner requires an exact versioned package target, received: ${invocation.packageSpec}`,
+			};
+		}
+		ownerArgs = [invocation.packageSpec];
+	} else {
+		ownerArgs = invocation.args;
+	}
+
 	const packageDir = getPackageDir();
 	const scriptPath = resolve(packageDir, configuredScript);
-	const target = normalizeSelfUpdatePackageTarget(updatePackageTarget);
-	if (!VERSIONED_PACKAGE_SPEC.test(target.installSpec)) {
-		return {
-			kind: "unavailable",
-			instruction: `The configured source owner requires an exact versioned package target, received: ${target.installSpec}`,
-		};
-	}
 	if (!existsSync(scriptPath)) {
 		return {
 			kind: "unavailable",
@@ -358,9 +375,27 @@ function resolveSourceOwnerSelfUpdate(updatePackageTarget: SelfUpdatePackageTarg
 		kind: "ready",
 		command: {
 			kind: "source-owner",
-			...makeSelfUpdateCommandStep(process.execPath, [scriptPath, target.installSpec]),
+			...makeSelfUpdateCommandStep(process.execPath, [scriptPath, ...ownerArgs]),
 		},
 	};
+}
+
+function resolveSourceOwnerSelfUpdate(
+	updatePackageTarget: SelfUpdatePackageTarget,
+): SourceOwnerUpdateCommandResolution {
+	return resolveSourceOwnerCommand({
+		kind: "package-spec",
+		packageSpec: normalizeSelfUpdatePackageTarget(updatePackageTarget).installSpec,
+	});
+}
+
+/**
+ * Resolve the configured source update owner for raw owner arguments such as
+ * `["--stage", "1.2.3"]` or `["--install"]`. Unlike `getSelfUpdateCommand`, the
+ * arguments pass through verbatim; validating their syntax is the caller's job.
+ */
+export function resolveSourceOwnerUpdateCommand(ownerArgs: readonly string[]): SourceOwnerUpdateCommandResolution {
+	return resolveSourceOwnerCommand({ kind: "owner-args", args: ownerArgs });
 }
 
 function getEntrypointPackageDir(): string | undefined {

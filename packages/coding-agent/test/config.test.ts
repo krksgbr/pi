@@ -12,6 +12,7 @@ import {
 	getSelfUpdateUnavailableInstruction,
 	getUpdateInstruction,
 	makeConfiguredSelfUpdateCommand,
+	resolveSourceOwnerUpdateCommand,
 } from "../src/config.ts";
 
 const execPathDescriptor = Object.getOwnPropertyDescriptor(process, "execPath");
@@ -528,6 +529,69 @@ describe("detectInstallMethod", () => {
 				},
 			],
 		});
+	});
+
+	test("resolves raw source-owner arguments without weakening exact version validation", () => {
+		setExecPath("/usr/local/bin/node");
+		const temp = mkdtempSync(join(tmpdir(), "pi-source-owner-"));
+		tempDir = temp;
+		const packageDir = join(temp, "packages", "coding-agent");
+		const entrypoint = join(packageDir, "dist", "cli.js");
+		const ownerScript = join(temp, "owner.mjs");
+		mkdirSync(join(packageDir, "dist"), { recursive: true });
+		writeFileSync(entrypoint, "");
+		writeFileSync(ownerScript, "");
+		writeFileSync(
+			join(packageDir, "package.json"),
+			JSON.stringify({
+				name: "@earendil-works/pi-coding-agent",
+				version: "0.0.0",
+				piConfig: { selfUpdateScript: "../../owner.mjs" },
+			}),
+		);
+		process.env.PI_PACKAGE_DIR = packageDir;
+		process.argv[1] = entrypoint;
+
+		expect(resolveSourceOwnerUpdateCommand(["--stage"])).toEqual({
+			kind: "ready",
+			command: {
+				kind: "source-owner",
+				command: "/usr/local/bin/node",
+				args: [ownerScript, "--stage"],
+				display: `/usr/local/bin/node ${ownerScript} --stage`,
+			},
+		});
+		expect(resolveSourceOwnerUpdateCommand(["--stage", "1.2.3"])).toEqual({
+			kind: "ready",
+			command: {
+				kind: "source-owner",
+				command: "/usr/local/bin/node",
+				args: [ownerScript, "--stage", "1.2.3"],
+				display: `/usr/local/bin/node ${ownerScript} --stage 1.2.3`,
+			},
+		});
+		expect(resolveSourceOwnerUpdateCommand(["--install"])).toEqual({
+			kind: "ready",
+			command: {
+				kind: "source-owner",
+				command: "/usr/local/bin/node",
+				args: [ownerScript, "--install"],
+				display: `/usr/local/bin/node ${ownerScript} --install`,
+			},
+		});
+
+		expect(
+			getSelfUpdateCommand("@earendil-works/pi-coding-agent", undefined, {
+				packageName: "@earendil-works/pi-coding-agent",
+				installSpec: "@new-scope/pi",
+			}),
+		).toBeUndefined();
+		expect(
+			getSelfUpdateUnavailableInstruction("@earendil-works/pi-coding-agent", undefined, {
+				packageName: "@earendil-works/pi-coding-agent",
+				installSpec: "@new-scope/pi",
+			}),
+		).toContain("requires an exact versioned package target");
 	});
 
 	test("does not self-update when npm install path is not writable", () => {

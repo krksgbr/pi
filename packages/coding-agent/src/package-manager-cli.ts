@@ -26,8 +26,10 @@ import {
 	getPackageDir,
 	getSelfUpdateCommand,
 	getSelfUpdateUnavailableInstruction,
+	isExactVersion,
 	makeConfiguredSelfUpdateCommand,
 	PACKAGE_NAME,
+	resolveSourceOwnerUpdateCommand,
 	type SelfUpdateCommand,
 	type SelfUpdatePackageTarget,
 	VERSION,
@@ -51,7 +53,15 @@ import {
 
 export type PackageCommand = "install" | "remove" | "update" | "list";
 
-type UpdateTarget = { type: "all" } | { type: "self" } | { type: "extensions"; source?: string } | { type: "models" };
+type UpdateTarget =
+	| { type: "all" }
+	| { type: "self" }
+	| { type: "extensions"; source?: string }
+	| { type: "models" }
+	| { type: "stage"; version?: string }
+	| { type: "install" };
+
+type SourceOwnerUpdateTarget = Extract<UpdateTarget, { type: "stage" } | { type: "install" }>;
 
 const DEFAULT_INSTALLER_API_BASE = "https://pi.dev/api/installer/releases";
 const MANAGED_INSTALL_MARKER = "managed-install.json";
@@ -303,6 +313,7 @@ interface PackageCommandOptions {
 	invalidArgument?: string;
 	missingOptionValue?: string;
 	conflictingOptions?: string;
+	invalidStageVersion?: string;
 }
 
 function reportSettingsErrors(settingsManager: SettingsManager, context: string): void {
@@ -322,7 +333,7 @@ function getPackageCommandUsage(command: PackageCommand): string {
 		case "remove":
 			return `${APP_NAME} remove <source> [-l] [--approve|--no-approve]`;
 		case "update":
-			return `${APP_NAME} update [source|self|pi] [--self|--extensions|--models|--all] [--extension <source>] [--approve|--no-approve] [--force]`;
+			return `${APP_NAME} update [source|self|pi] [--self|--extensions|--models|--all] [--extension <source>] [--stage [version]|--install] [--approve|--no-approve] [--force]`;
 		case "list":
 			return `${APP_NAME} list [--approve|--no-approve]`;
 	}
@@ -398,6 +409,8 @@ Options:
   --models                Refresh model catalogs only
   --all                   Update pi and installed packages
   --extension <source>    Update one package only
+  --stage [version]       Stage a source-owned update, optionally at an exact version
+  --install               Install the staged source-owned update (explicit approval)
   -a, --approve           Trust project-local files for this command
   -na, --no-approve       Ignore project-local files for this command
   --force                 Reinstall pi even if the current version is latest
@@ -408,6 +421,11 @@ Short forms:
   ${APP_NAME} update --models       Refresh model catalogs only
   ${APP_NAME} update <source>       Update one package
   ${APP_NAME} update pi             Update pi only (self works as alias to pi)
+
+Source-owned installs (piConfig.selfUpdateScript):
+  ${APP_NAME} update --stage            Stage the latest release without installing it
+  ${APP_NAME} update --stage 1.2.3      Stage an exact version
+  ${APP_NAME} update --install          Install the staged update
 `);
 			return;
 
@@ -445,12 +463,16 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 	let invalidArgument: string | undefined;
 	let missingOptionValue: string | undefined;
 	let conflictingOptions: string | undefined;
+	let invalidStageVersion: string | undefined;
 	let source: string | undefined;
 	let selfFlag = false;
 	let extensionsFlag = false;
 	let modelsFlag = false;
 	let allFlag = false;
 	let extensionFlagSource: string | undefined;
+	let stageFlag = false;
+	let installFlag = false;
+	let stageVersion: string | undefined;
 
 	for (let index = 0; index < rest.length; index++) {
 		const arg = rest[index];
@@ -523,6 +545,37 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 			continue;
 		}
 
+		if (arg === "--stage") {
+			if (command !== "update") {
+				invalidOption = invalidOption ?? arg;
+				continue;
+			}
+
+			const value = rest[index + 1];
+			const version = value && !value.startsWith("-") ? value : undefined;
+			if (version) {
+				index++;
+			}
+			if (stageFlag) {
+				conflictingOptions = conflictingOptions ?? "--stage can only be provided once";
+			}
+			stageFlag = true;
+			stageVersion = stageVersion ?? version;
+			continue;
+		}
+
+		if (arg === "--install") {
+			if (command !== "update") {
+				invalidOption = invalidOption ?? arg;
+				continue;
+			}
+			if (installFlag) {
+				conflictingOptions = conflictingOptions ?? "--install can only be provided once";
+			}
+			installFlag = true;
+			continue;
+		}
+
 		if (arg === "--extension") {
 			if (command !== "update") {
 				invalidOption = invalidOption ?? arg;
@@ -557,55 +610,77 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 	let updateTarget: UpdateTarget | undefined;
 	let showExtensionsSkippedNote = false;
 	if (command === "update") {
-		if (allFlag && (selfFlag || extensionsFlag || modelsFlag || extensionFlagSource)) {
-			conflictingOptions =
-				conflictingOptions ?? "--all cannot be combined with --self, --extensions, --models, or --extension";
-		}
-		if (allFlag && source) {
-			conflictingOptions = conflictingOptions ?? "--all cannot be combined with a positional source";
-		}
-
-		if (modelsFlag) {
-			if (selfFlag || extensionsFlag || allFlag || extensionFlagSource) {
+		if (stageFlag || installFlag) {
+			const requested = installFlag && stageFlag ? "--install/--stage" : installFlag ? "--install" : "--stage";
+			if (installFlag && stageFlag) {
+				conflictingOptions = conflictingOptions ?? "--install cannot be combined with --stage";
+			}
+			if (selfFlag || extensionsFlag || modelsFlag || allFlag || extensionFlagSource) {
 				conflictingOptions =
-					conflictingOptions ?? "--models cannot be combined with --self, --extensions, --all, or --extension";
+					conflictingOptions ??
+					`${requested} cannot be combined with --self, --extensions, --models, --all, or --extension`;
+			}
+			if (force) {
+				conflictingOptions = conflictingOptions ?? `${requested} cannot be combined with --force`;
 			}
 			if (source) {
-				conflictingOptions = conflictingOptions ?? "--models cannot be combined with a positional source";
+				conflictingOptions = conflictingOptions ?? `${requested} does not accept a positional argument`;
 			}
-			updateTarget = { type: "models" };
-		} else if (extensionFlagSource) {
-			if (selfFlag || extensionsFlag || allFlag) {
-				conflictingOptions =
-					conflictingOptions ?? "--extension cannot be combined with --self, --extensions, or --all";
+			if (stageVersion !== undefined && !isExactVersion(stageVersion)) {
+				invalidStageVersion = invalidStageVersion ?? stageVersion;
 			}
-			if (source) {
-				conflictingOptions = conflictingOptions ?? "--extension cannot be combined with a positional source";
-			}
-			updateTarget = { type: "extensions", source: extensionFlagSource };
-		} else if (source) {
-			const sourceIsSelf = source === "self" || source === "pi";
-			if (sourceIsSelf) {
-				updateTarget = extensionsFlag ? { type: "all" } : { type: "self" };
-			} else {
-				if (extensionsFlag || selfFlag || allFlag) {
-					conflictingOptions =
-						conflictingOptions ??
-						"positional update targets cannot be combined with --self, --extensions, or --all";
-				}
-				updateTarget = { type: "extensions", source };
-			}
-		} else if (allFlag) {
-			updateTarget = { type: "all" };
-		} else if (selfFlag && extensionsFlag) {
-			updateTarget = { type: "all" };
-		} else if (selfFlag) {
-			updateTarget = { type: "self" };
-		} else if (extensionsFlag) {
-			updateTarget = { type: "extensions" };
+			updateTarget = installFlag ? { type: "install" } : { type: "stage", version: stageVersion };
 		} else {
-			updateTarget = { type: "self" };
-			showExtensionsSkippedNote = true;
+			if (allFlag && (selfFlag || extensionsFlag || modelsFlag || extensionFlagSource)) {
+				conflictingOptions =
+					conflictingOptions ?? "--all cannot be combined with --self, --extensions, --models, or --extension";
+			}
+			if (allFlag && source) {
+				conflictingOptions = conflictingOptions ?? "--all cannot be combined with a positional source";
+			}
+
+			if (modelsFlag) {
+				if (selfFlag || extensionsFlag || allFlag || extensionFlagSource) {
+					conflictingOptions =
+						conflictingOptions ?? "--models cannot be combined with --self, --extensions, --all, or --extension";
+				}
+				if (source) {
+					conflictingOptions = conflictingOptions ?? "--models cannot be combined with a positional source";
+				}
+				updateTarget = { type: "models" };
+			} else if (extensionFlagSource) {
+				if (selfFlag || extensionsFlag || allFlag) {
+					conflictingOptions =
+						conflictingOptions ?? "--extension cannot be combined with --self, --extensions, or --all";
+				}
+				if (source) {
+					conflictingOptions = conflictingOptions ?? "--extension cannot be combined with a positional source";
+				}
+				updateTarget = { type: "extensions", source: extensionFlagSource };
+			} else if (source) {
+				const sourceIsSelf = source === "self" || source === "pi";
+				if (sourceIsSelf) {
+					updateTarget = extensionsFlag ? { type: "all" } : { type: "self" };
+				} else {
+					if (extensionsFlag || selfFlag || allFlag) {
+						conflictingOptions =
+							conflictingOptions ??
+							"positional update targets cannot be combined with --self, --extensions, or --all";
+					}
+					updateTarget = { type: "extensions", source };
+				}
+			} else if (allFlag) {
+				updateTarget = { type: "all" };
+			} else if (selfFlag && extensionsFlag) {
+				updateTarget = { type: "all" };
+			} else if (selfFlag) {
+				updateTarget = { type: "self" };
+			} else if (extensionsFlag) {
+				updateTarget = { type: "extensions" };
+			} else {
+				updateTarget = { type: "self" };
+				showExtensionsSkippedNote = true;
+			}
 		}
 	}
 
@@ -622,6 +697,7 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 		invalidArgument,
 		missingOptionValue,
 		conflictingOptions,
+		invalidStageVersion,
 	};
 }
 
@@ -901,6 +977,41 @@ function restoreLauncherShebang(packageName: string, shebang: string): void {
 	}
 }
 
+async function runSourceOwnerUpdateRequest(target: SourceOwnerUpdateTarget): Promise<boolean> {
+	const ownerArgs =
+		target.type === "install" ? ["--install"] : target.version ? ["--stage", target.version] : ["--stage"];
+	const requested = ownerArgs.join(" ");
+	const resolution = resolveSourceOwnerUpdateCommand(ownerArgs);
+	if (resolution.kind !== "ready") {
+		console.error(chalk.red(`error: ${APP_NAME} update ${requested} is not supported for this installation.`));
+		if (resolution.kind === "unavailable") {
+			console.error(resolution.instruction);
+		} else {
+			console.error("This installation does not declare piConfig.selfUpdateScript, so it is not source-owned.");
+		}
+		const entrypoint = process.argv[1];
+		if (entrypoint) {
+			console.error("");
+			console.error(`Location of ${APP_NAME} executable: ${entrypoint}`);
+		}
+		process.exitCode = 1;
+		return true;
+	}
+
+	try {
+		await runSelfUpdate(resolution.command);
+	} catch (error: unknown) {
+		if (error instanceof SelfUpdateProcessError) {
+			process.exitCode = error.exitCode;
+		} else {
+			const message = error instanceof Error ? error.message : "Unknown source update error";
+			console.error(chalk.red(`Error: ${message}`));
+			process.exitCode = 1;
+		}
+	}
+	return true;
+}
+
 function prepareWindowsNpmSelfUpdate(): void {
 	if (process.platform !== "win32") {
 		return;
@@ -1105,12 +1216,26 @@ export async function handlePackageCommand(
 		return true;
 	}
 
+	if (options.invalidStageVersion !== undefined) {
+		console.error(chalk.red(`--stage requires an exact semantic version, received: ${options.invalidStageVersion}`));
+		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
+		process.exitCode = 1;
+		return true;
+	}
+
 	const source = options.source;
 	if ((options.command === "install" || options.command === "remove") && !source) {
 		console.error(chalk.red(`Missing ${options.command} source.`));
 		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
 		process.exitCode = 1;
 		return true;
+	}
+
+	if (
+		options.command === "update" &&
+		(options.updateTarget?.type === "stage" || options.updateTarget?.type === "install")
+	) {
+		return runSourceOwnerUpdateRequest(options.updateTarget);
 	}
 
 	if (options.command === "update" && options.updateTarget?.type === "models") {
