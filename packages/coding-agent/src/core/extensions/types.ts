@@ -381,8 +381,14 @@ export interface ExtensionContext {
 	isIdle(): boolean;
 	/** Whether project-local trust is active for this context. */
 	isProjectTrusted(): boolean;
-	/** The current abort signal, or undefined when the agent is not streaming. */
+	/** The current agent execution signal, or undefined after that execution finishes. */
 	signal: AbortSignal | undefined;
+	/**
+	 * Logical run cancellation, including recovery and awaited agent_settled handlers.
+	 * Capture this signal when queued work must remain cancellable after a tool returns.
+	 * Undefined outside a logical run; later runs receive a new signal.
+	 */
+	readonly runSignal: AbortSignal | undefined;
 	/** Abort the current agent operation */
 	abort(): void;
 	/** Whether there are queued messages waiting */
@@ -2384,6 +2390,7 @@ export interface ExtensionContextActions {
 	isIdle: () => boolean;
 	isProjectTrusted: () => boolean;
 	getSignal: () => AbortSignal | undefined;
+	getRunSignal: () => AbortSignal | undefined;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;

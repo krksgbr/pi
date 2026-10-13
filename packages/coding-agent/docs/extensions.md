@@ -1049,7 +1049,7 @@ In parallel tool mode, `tool_result` and `tool_execution_end` may interleave in 
 - Handlers can return partial patches (`content`, `details`, `structuredContent`, `isError`, or `usage`); omitted fields keep their current values
 - Replacing `content` without returning `structuredContent` drops the structured content, because it may no longer match
 
-Use `ctx.signal` for nested async work inside the handler. This lets Esc cancel model calls, `fetch()`, and other abort-aware operations started by the extension.
+Use `ctx.signal` for nested async work inside the handler. This lets Esc cancel model calls, `fetch()`, and other abort-aware operations started by the extension. It becomes unavailable when the physical execution ends, before awaited `agent_settled` handlers finish, so capture [`ctx.runSignal`](#ctxrunsignal) when queued work must stay cancellable through recovery and settlement.
 
 ```typescript
 import { isBashToolResult } from "@earendil-works/pi-coding-agent";
@@ -1249,6 +1249,19 @@ pi.on("tool_result", async (event, ctx) => {
 
   const data = await response.json();
   return { details: data };
+});
+```
+
+### ctx.runSignal
+
+The abort signal of the current logical run, or `undefined` when no run owns one. A logical run spans prompt execution through recovery, retries, and awaited `agent_settled` handlers.
+
+`ctx.signal` tracks the physical agent execution and is already retired when settlement handlers run. Capture `ctx.runSignal` during a tool or event when queued work, such as session navigation, must remain cancellable through that boundary; user abort and session disposal abort it even while settlement handlers are still awaited. It becomes unavailable after the settlement handlers finish, and the next run gets a new signal. The `agent_settled.aborted` field is a snapshot taken when the handler is dispatched, so an awaited handler that needs to observe a later abort must watch its captured run signal instead.
+
+```typescript
+pi.on("agent_settled", async (event, ctx) => {
+  const runSignal = ctx.runSignal;
+  await queueSessionNavigation({ signal: runSignal });
 });
 ```
 

@@ -509,7 +509,7 @@ export class AgentSession {
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
 	private _promptPreflightCount = 0;
-	private _agentRunAbortRequested = false;
+	private _agentRunAbortController: AbortController | undefined;
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
 
@@ -1788,9 +1788,10 @@ export class AgentSession {
 		try {
 			const aborted = this._agentRunAbortRequested;
 			await this._extensionRunner.emit({ type: "agent_settled", aborted });
-			this._emit({ type: "agent_settled", aborted });
+			this._emit({ type: "agent_settled", aborted: this._agentRunAbortRequested });
 		} finally {
 			this._isEmittingAgentSettled = false;
+			this._agentRunAbortController = undefined;
 		}
 
 		const deferred = this._deferredSettledActions.splice(0);
@@ -2136,7 +2137,7 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
-		if (this._isAgentRunActive) this._agentRunAbortRequested = true;
+		this._agentRunAbortController?.abort();
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -2206,6 +2207,15 @@ export class AgentSession {
 	/** Whether the session is processing a logical run, including a context transition and its continuation. */
 	get isStreaming(): boolean {
 		return this._isAgentRunActive || isActiveContextTransitionState(this._contextTransitionState);
+	}
+
+	/** Cancellation for the logical run, retained through awaited settlement handlers. */
+	get runSignal(): AbortSignal | undefined {
+		return this._agentRunAbortController?.signal;
+	}
+
+	private get _agentRunAbortRequested(): boolean {
+		return this.runSignal?.aborted ?? false;
 	}
 
 	/** Whether the session has no active agent run, transition, compaction, branch summary, retry, or queued continuation. */
@@ -2645,12 +2655,13 @@ export class AgentSession {
 	 */
 	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
 		this._isAgentRunActive = true;
-		this._agentRunAbortRequested = false;
+		this._agentRunAbortController = new AbortController();
 		let messages: AgentMessage[];
 		try {
 			messages = await this._prepareRun(trigger);
 		} catch (error) {
 			this._isAgentRunActive = false;
+			this._agentRunAbortController = undefined;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
 			this._resolveIdleWaitIfIdle();
@@ -3435,7 +3446,7 @@ export class AgentSession {
 	 * @param source Provenance for host-owned lifecycle cancellation. Defaults to an explicit user abort.
 	 */
 	async abort(source: AgentSessionAbortSource = "user"): Promise<void> {
-		if (this._isAgentRunActive) this._agentRunAbortRequested = true;
+		this._agentRunAbortController?.abort();
 		this.abortRetry();
 		this.abortCompaction();
 		this.abortBranchSummary();
@@ -4452,6 +4463,7 @@ export class AgentSession {
 				isIdle: () => this.isIdle,
 				isProjectTrusted: () => this.settingsManager.isProjectTrusted(),
 				getSignal: () => this.agent.signal,
+				getRunSignal: () => this.runSignal,
 				abort: () => {
 					if (this._extensionAbortHandler) {
 						this._extensionAbortHandler();

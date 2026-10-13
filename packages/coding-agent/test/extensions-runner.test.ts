@@ -113,6 +113,7 @@ describe("ExtensionRunner", () => {
 		isIdle: () => true,
 		isProjectTrusted: () => true,
 		getSignal: () => undefined,
+		getRunSignal: () => undefined,
 		abort: () => {},
 		hasPendingMessages: () => false,
 		shutdown: () => {},
@@ -608,6 +609,31 @@ describe("ExtensionRunner", () => {
 
 			controller.abort();
 			expect(ctx.signal?.aborted).toBe(true);
+		});
+
+		it("keeps the logical run signal lazy and distinct from the agent execution signal", async () => {
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			const execution = new AbortController();
+			let run: AbortController | undefined;
+			runner.bindCore(extensionActions, {
+				...extensionContextActions,
+				getSignal: () => execution.signal,
+				getRunSignal: () => run?.signal,
+			});
+			const contexts = [
+				runner.createContext(),
+				runner.createToolContext("tool", execution.signal),
+				runner.createCommandContext(),
+			];
+			for (const ctx of contexts) expect(ctx.runSignal).toBeUndefined();
+			run = new AbortController();
+			for (const ctx of contexts) {
+				expect(ctx.runSignal).toBe(run.signal);
+				expect(ctx.signal).toBe(execution.signal);
+			}
+			runner.invalidate("Replaced session");
+			for (const ctx of contexts) expect(() => ctx.runSignal).toThrow("Replaced session");
 		});
 
 		it("exposes print mode and hasUI false by default", async () => {

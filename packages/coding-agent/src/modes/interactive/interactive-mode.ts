@@ -2547,6 +2547,9 @@ export class InteractiveMode {
 			isIdle: () => this.session.isIdle,
 			isProjectTrusted: () => this.settingsManager.isProjectTrusted(),
 			signal: this.session.agent.signal,
+			get runSignal() {
+				return extensionRunner.createContext().runSignal;
+			},
 			abort: () => {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			},
@@ -3354,7 +3357,7 @@ export class InteractiveMode {
 		// Set up handlers on defaultEditor - they use this.editor for text access
 		// so they work correctly regardless of which editor is active
 		this.defaultEditor.onEscape = () => {
-			if (this.session.isStreaming) {
+			if (this.session.isStreaming || this.session.runSignal !== undefined) {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			} else if (this.session.isBashRunning) {
 				this.session.abortBash();
