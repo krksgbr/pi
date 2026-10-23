@@ -1,4 +1,5 @@
 import type { GenerateContentParameters } from "@google/genai";
+import { Compile } from "typebox/compile";
 import { describe, expect, it } from "vitest";
 import { streamSimple as streamSimpleGoogle } from "../src/api/google-generative-ai.ts";
 import {
@@ -271,6 +272,99 @@ describe("google-shared convertTools", () => {
 	it("returns undefined for empty tool list", () => {
 		expect(convertTools([])).toBeUndefined();
 		expect(convertTools([], true)).toBeUndefined();
+	});
+
+	// Gemini VALIDATED validates the parameter root as a declaration object and rejects an
+	// object union without a root `properties` map (400 INVALID_ARGUMENT on a live request).
+	const timingVariant = (field: string) => ({
+		type: "object",
+		required: ["call", "label", field],
+		properties: {
+			call: {
+				type: "object",
+				required: ["tool"],
+				properties: { tool: { type: "string" }, arguments: { type: "object" } },
+			},
+			label: { type: "string" },
+			[field]: { type: "string" },
+		},
+		additionalProperties: false,
+	});
+	const rootUnion = {
+		type: "object",
+		anyOf: [timingVariant("at"), timingVariant("every"), timingVariant("cron")],
+	};
+
+	it("adds an empty root properties map to an object union without touching its branches", () => {
+		const snapshot = structuredClone(rootUnion);
+		const decl = convertTools([makeTool(rootUnion)], false)?.[0]?.functionDeclarations?.[0];
+		const emitted = decl?.parametersJsonSchema as Record<string, unknown>;
+
+		expect(emitted).toEqual({ ...rootUnion, properties: {} });
+		expect(emitted.anyOf).toBe(rootUnion.anyOf);
+		expect(rootUnion).toEqual(snapshot);
+	});
+
+	it("returns a populated root properties map unchanged", () => {
+		const parameters = { type: "object", properties: { command: { type: "string" } }, required: ["command"] };
+		const decl = convertTools([makeTool(parameters)], false)?.[0]?.functionDeclarations?.[0];
+
+		expect(decl?.parametersJsonSchema).toBe(parameters);
+	});
+
+	it("leaves the legacy parameters path unchanged for a root union", () => {
+		const decl = convertTools([makeTool(rootUnion)], true)?.[0]?.functionDeclarations?.[0];
+
+		expect(decl?.parameters).toEqual(rootUnion);
+		expect(decl?.parameters).not.toHaveProperty("properties");
+	});
+
+	it("keeps VALIDATED for a mixed set whose root union tool falls back to non-strict", () => {
+		const strictTool = makeTool({ type: "object", properties: { path: { type: "string" } } });
+		strictTool.constrainedSampling = { type: "json_schema", strict: "prefer" };
+		const unionTool = makeTool(rootUnion);
+
+		expect(resolveGoogleFunctionCallingMode([strictTool, unionTool], undefined, true)).toBe("VALIDATED");
+	});
+
+	it("still rejects strict=require tools whose root union cannot be made strict", () => {
+		const tool = makeTool(rootUnion);
+		tool.constrainedSampling = { type: "json_schema", strict: "require" };
+
+		expect(() => convertTools([tool], false, true)).toThrow(
+			'Tool "test_tool" requires JSON-schema constrained sampling',
+		);
+	});
+
+	it("keeps root union schemas semantically equivalent for valid and invalid arguments", () => {
+		const original = Compile(rootUnion as Tool["parameters"]);
+		const emitted = convertTools([makeTool(rootUnion)], false)?.[0]?.functionDeclarations?.[0]?.parametersJsonSchema;
+		const converted = Compile(emitted as Tool["parameters"]);
+		const call = { tool: "bash", arguments: {} };
+		const valid = [
+			{ call, label: "at job", at: "+10m" },
+			{ call, label: "every job", every: "5m" },
+			{ call, label: "cron job", cron: "5 * * * *" },
+		];
+		const invalid = [
+			{ call, label: "missing timing" },
+			{ call, label: "conflicting", at: "+10m", every: "5m" },
+		];
+
+		for (const instance of [...valid, ...invalid]) {
+			expect(converted.Check(instance)).toBe(original.Check(instance));
+		}
+		for (const instance of valid) expect(original.Check(instance)).toBe(true);
+		for (const instance of invalid) expect(original.Check(instance)).toBe(false);
+	});
+
+	it.each([
+		["untyped union", { anyOf: [{ type: "string" }, { type: "number" }] }],
+		["scalar", { type: "string" }],
+	])("leaves an explicitly non-object %s schema untouched", (_label, parameters) => {
+		const decl = convertTools([makeTool(parameters)], false)?.[0]?.functionDeclarations?.[0];
+
+		expect(decl?.parametersJsonSchema).toBe(parameters);
 	});
 });
 

@@ -500,12 +500,24 @@ export function convertTools(
 			functionDeclarations: tools.map((tool) => {
 				const strict = resolveJsonSchemaStrictSampling(tool, supportsStrictMode);
 				const parameters = getJsonSchemaToolParameters(tool, strict);
+				// Gemini VALIDATED validates the parameter root as a declaration object and rejects an
+				// object union without a root `properties` map (400 INVALID_ARGUMENT) even though the
+				// JSON Schema is valid. An empty map is semantically identical to an absent one; the
+				// union branches and every other keyword stay untouched, and the caller's schema is
+				// never mutated.
+				const root =
+					typeof parameters === "object" && parameters !== null
+						? (parameters as { type?: unknown; properties?: unknown })
+						: undefined;
+				const lacksRootProperties = root?.type === "object" && root.properties === undefined;
+				const parametersJsonSchema =
+					!useParameters && lacksRootProperties ? { ...parameters, properties: {} } : parameters;
 				return {
 					name: tool.name,
 					description: tool.description,
 					...(useParameters
 						? { parameters: sanitizeForOpenApi(parameters as unknown) }
-						: { parametersJsonSchema: rewriteConstAsEnum(parameters) }),
+						: { parametersJsonSchema: rewriteConstAsEnum(parametersJsonSchema) }),
 				};
 			}),
 		},
