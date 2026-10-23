@@ -55,8 +55,18 @@ function createFixture() {
 		extensionDialogs: [] as unknown[],
 		programStatus: { setBlocked: vi.fn() },
 		disposeActiveSelector: vi.fn(),
+		extensionDialogs: [] as unknown[],
+		programStatus: { setBlocked: vi.fn() },
 	};
-
+	// Extension-dialog helpers live on the prototype; bind them to this partial instance.
+	for (const method of [
+		"pushExtensionDialog",
+		"removeExtensionDialog",
+		"showTopExtensionDialog",
+		"showExtensionSelector",
+	] as const) {
+		fakeThis[method] = (InteractiveMode as any).prototype[method];
+	}
 	editorContainer.addChild(editor);
 	ui.addChild(editorContainer);
 	ui.setFocus(editor);
@@ -75,9 +85,6 @@ describe("InteractiveMode.setCustomEditorComponent", () => {
 
 	test("keeps an extension confirmation mounted and pending through editor replacement and restoration", async () => {
 		const { terminal, ui, editorContainer, editor, fakeThis } = createFixture();
-		fakeThis.showExtensionSelector = (...args: unknown[]) =>
-			(InteractiveMode as any).prototype.showExtensionSelector.apply(fakeThis, args);
-		fakeThis.hideExtensionSelector = () => (InteractiveMode as any).prototype.hideExtensionSelector.call(fakeThis);
 		editor.setText("draft before confirmation");
 		const confirm = (InteractiveMode as any).prototype.showExtensionConfirm.call(
 			fakeThis,
