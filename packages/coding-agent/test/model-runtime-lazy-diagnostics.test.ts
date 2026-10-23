@@ -9,7 +9,7 @@ vi.mock("@earendil-works/pi-ai", async (importOriginal) => {
 	return {
 		...actual,
 		lazyStream: (...args: Parameters<typeof lazyStream>) => {
-			observed.signal = args[2];
+			observed.signal = args[3];
 			return lazyStream(...args);
 		},
 	};
