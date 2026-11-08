@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ENV_AGENT_DIR } from "../../src/config.ts";
 import {
 	type CreateAgentSessionRuntimeFactory,
 	createAgentSessionFromServices,
@@ -31,10 +32,24 @@ type RecordedSessionEvent =
 
 describe("AgentSessionRuntime characterization", () => {
 	const cleanups: Array<() => Promise<void> | void> = [];
+	let testRoot: string;
+
+	beforeEach(() => {
+		testRoot = mkdtempSync(join(tmpdir(), "pi-runtime-suite-"));
+		vi.stubEnv(ENV_AGENT_DIR, join(testRoot, "default-agent"));
+	});
 
 	afterEach(async () => {
-		while (cleanups.length > 0) {
-			await cleanups.pop()?.();
+		try {
+			while (cleanups.length > 0) {
+				await cleanups.pop()?.();
+			}
+		} finally {
+			try {
+				expect(existsSync(join(testRoot, "default-agent", "sessions"))).toBe(false);
+			} finally {
+				rmSync(testRoot, { recursive: true, force: true });
+			}
 		}
 	});
 
@@ -42,8 +57,7 @@ describe("AgentSessionRuntime characterization", () => {
 		extensionFactory: ExtensionFactory,
 		options?: { cwd?: string; sessionDir?: string; bootstrapModel?: boolean; bootstrapThinkingLevel?: boolean },
 	) {
-		const tempDir =
-			options?.cwd ?? join(tmpdir(), `pi-runtime-suite-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		const tempDir = options?.cwd ?? join(testRoot, "project");
 		mkdirSync(tempDir, { recursive: true });
 
 		const faux = registerFauxProvider({
@@ -52,6 +66,7 @@ describe("AgentSessionRuntime characterization", () => {
 				{ id: "faux-2", reasoning: false },
 			],
 		});
+		cleanups.push(() => faux.unregister());
 		faux.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two"), fauxAssistantMessage("three")]);
 
 		const authStorage = AuthStorage.inMemory();
@@ -108,17 +123,10 @@ describe("AgentSessionRuntime characterization", () => {
 		const runtime = await createAgentSessionRuntime(createRuntime, {
 			cwd: tempDir,
 			agentDir: tempDir,
-			sessionManager: SessionManager.create(tempDir, options?.sessionDir),
+			sessionManager: SessionManager.create(tempDir, options?.sessionDir ?? join(testRoot, "sessions")),
 		});
+		cleanups.push(() => runtime.dispose());
 		await runtime.session.bindExtensions({});
-
-		cleanups.push(async () => {
-			await runtime.dispose();
-			faux.unregister();
-			if (existsSync(tempDir)) {
-				rmSync(tempDir, { recursive: true, force: true });
-			}
-		});
 
 		return { runtime, faux, tempDir };
 	}
@@ -377,9 +385,9 @@ describe("AgentSessionRuntime characterization", () => {
 		expect(runtime.session.sessionFile).toBe(originalSessionFile);
 
 		events.length = 0;
-		const otherDir = join(tmpdir(), `pi-runtime-other-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		const otherDir = join(testRoot, "other");
 		mkdirSync(otherDir, { recursive: true });
-		const otherSession = SessionManager.create(otherDir);
+		const otherSession = SessionManager.create(otherDir, join(testRoot, "other-sessions"));
 		otherSession.appendMessage({ role: "user", content: [{ type: "text", text: "other" }], timestamp: Date.now() });
 		const otherSessionFile = otherSession.getSessionFile();
 		cancelReason = "resume";
@@ -491,7 +499,7 @@ describe("AgentSessionRuntime characterization", () => {
 	});
 
 	it("duplicates the current active branch in-memory when forking at the current position", async () => {
-		const tempDir = join(tmpdir(), `pi-runtime-suite-in-memory-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		const tempDir = join(testRoot, "in-memory");
 		mkdirSync(tempDir, { recursive: true });
 
 		const faux = registerFauxProvider({
@@ -500,6 +508,7 @@ describe("AgentSessionRuntime characterization", () => {
 				{ id: "faux-2", reasoning: false },
 			],
 		});
+		cleanups.push(() => faux.unregister());
 		faux.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two"), fauxAssistantMessage("three")]);
 
 		const authStorage = AuthStorage.inMemory();
@@ -555,14 +564,8 @@ describe("AgentSessionRuntime characterization", () => {
 			agentDir: tempDir,
 			sessionManager: SessionManager.inMemory(tempDir),
 		});
+		cleanups.push(() => runtime.dispose());
 		await runtime.session.bindExtensions({});
-		cleanups.push(async () => {
-			await runtime.dispose();
-			faux.unregister();
-			if (existsSync(tempDir)) {
-				rmSync(tempDir, { recursive: true, force: true });
-			}
-		});
 
 		await runtime.session.prompt("hello");
 		await runtime.session.prompt("again");
@@ -608,8 +611,8 @@ describe("AgentSessionRuntime characterization", () => {
 	});
 
 	it("updates the runtime session cwd on cross-cwd session replacement", async () => {
-		const firstDir = join(tmpdir(), `pi-runtime-cwd-a-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-		const secondDir = join(tmpdir(), `pi-runtime-cwd-b-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		const firstDir = join(testRoot, "cwd-a");
+		const secondDir = join(testRoot, "cwd-b");
 		mkdirSync(firstDir, { recursive: true });
 		mkdirSync(secondDir, { recursive: true });
 		const { runtime, faux, tempDir } = await createRuntimeForTest(() => {}, { cwd: firstDir });
@@ -665,7 +668,7 @@ describe("AgentSessionRuntime characterization", () => {
 		const otherRuntime = await createAgentSessionRuntime(createOtherRuntime, {
 			cwd: secondDir,
 			agentDir: tempDir,
-			sessionManager: SessionManager.create(secondDir),
+			sessionManager: SessionManager.create(secondDir, join(testRoot, "other-sessions")),
 		});
 		cleanups.push(async () => {
 			await otherRuntime.dispose();
@@ -738,7 +741,7 @@ describe("AgentSessionRuntime characterization", () => {
 		const otherRuntime = await createAgentSessionRuntime(createOtherRuntime, {
 			cwd: otherDir,
 			agentDir: tempDir,
-			sessionManager: SessionManager.create(otherDir),
+			sessionManager: SessionManager.create(otherDir, join(testRoot, "other-sessions")),
 		});
 		cleanups.push(async () => {
 			await otherRuntime.dispose();
