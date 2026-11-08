@@ -18,6 +18,7 @@ export {
 	type AgentSessionConfig,
 	type AgentSessionEvent,
 	type AgentSessionEventListener,
+	type InputAdmissionEndEvent,
 	type ModelCycleResult,
 	type ParsedSkillBlock,
 	type PromptOptions,

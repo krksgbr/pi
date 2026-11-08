@@ -107,13 +107,26 @@ describe("Input Event", () => {
 		expect((globalThis as any).testVar).toBeUndefined();
 	});
 
-	it("catches handler errors and continues", async () => {
+	it("cancels on handler errors and reports the native diagnostic", async () => {
 		const r = await createRunner(`export default p => p.on("input", async () => { throw new Error("boom"); });`);
 		const errs: string[] = [];
 		r.onError((e) => errs.push(e.error));
 		const result = await r.emitInput("x", undefined, "interactive");
-		expect(result.action).toBe("continue");
+		expect(result.action).toBe("cancel");
 		expect(errs).toContain("boom");
+	});
+
+	it.each(["compact", "cancel"])("short-circuits on %s after preserving earlier transforms", async (action) => {
+		const r = await createRunner(
+			`export default p => p.on("input", e => ({ action: "transform", text: "T:" + e.text }));`,
+			`export default p => p.on("input", () => ({ action: "${action}" }));`,
+			`export default p => p.on("input", () => { throw new Error("must not run"); });`,
+		);
+		const errors: string[] = [];
+		r.onError((error) => errors.push(error.error));
+		const result = await r.emitInput("A", undefined, "interactive");
+		expect(result).toEqual(action === "compact" ? { action, text: "T:A", images: undefined } : { action });
+		expect(errors).toEqual([]);
 	});
 
 	it("hasHandlers returns correct value", async () => {

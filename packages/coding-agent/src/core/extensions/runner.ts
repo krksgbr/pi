@@ -399,6 +399,12 @@ export class ExtensionRunner {
 	private shortcutDiagnostics: ResourceDiagnostic[] = [];
 	private commandDiagnostics: ResourceDiagnostic[] = [];
 	private staleMessage: string | undefined;
+	private readonly lifetime = new AbortController();
+
+	/** Aborted when this runner is invalidated; pending input must not outlive it. */
+	get signal(): AbortSignal {
+		return this.lifetime.signal;
+	}
 	private uiPromptDepth = 0;
 	private activeUIPrompt: { kind: UIPromptKind; title?: string } | undefined;
 
@@ -747,6 +753,7 @@ export class ExtensionRunner {
 	): void {
 		if (!this.staleMessage) {
 			this.staleMessage = message;
+			this.lifetime.abort(new Error(message));
 			this.runtime.invalidate(message);
 		}
 	}
@@ -1171,6 +1178,7 @@ export class ExtensionRunner {
 						error: message,
 						stack,
 					});
+					if (event.type === "session_before_compact") throw err;
 				}
 			}
 		}
@@ -1585,32 +1593,50 @@ export class ExtensionRunner {
 		return { skillPaths, promptPaths, themePaths };
 	}
 
-	/** Emit input event. Transforms chain, "handled" short-circuits. */
+	/** Transforms chain; handled, compact and cancel stop dispatch. Input defects fail closed. */
 	async emitInput(
 		text: string,
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
-	): Promise<InputEventResult> {
+		signal?: AbortSignal,
+	): Promise<
+		Exclude<InputEventResult, { action: "compact" }> | { action: "compact"; text: string; images?: ImageContent[] }
+	> {
 		const ctx = this.createContext();
+		const cancellation = signal ? AbortSignal.any([signal, this.signal]) : this.signal;
 		let currentText = text;
 		let currentImages = images;
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "input")) {
 			for (const handler of handlers) {
+				if (cancellation.aborted) return { action: "cancel" };
+				let onAbort: (() => void) | undefined;
 				try {
+					this.assertActive();
 					const event: InputEvent = {
 						type: "input",
 						text: currentText,
 						images: currentImages,
 						source,
 						streamingBehavior,
+						signal,
 					};
-					const result = (await handler(event, ctx)) as InputEventResult | undefined;
-					if (result?.action === "handled") return result;
+					const aborted = new Promise<InputEventResult>((resolve) => {
+						onAbort = () => resolve({ action: "cancel" });
+						cancellation.addEventListener("abort", onAbort, { once: true });
+					});
+					const result = (await Promise.race([handler(event, ctx), aborted])) as InputEventResult | undefined;
+					if (cancellation.aborted) return { action: "cancel" };
+					this.assertActive();
+					if (result?.action === "handled" || result?.action === "cancel") return result;
+					if (result?.action === "compact") return { action: "compact", text: currentText, images: currentImages };
 					if (result?.action === "transform") {
+						if (typeof result.text !== "string") throw new Error("Input transform must supply text");
 						currentText = result.text;
 						currentImages = result.images ?? currentImages;
+					} else if (result !== undefined && result?.action !== "continue") {
+						throw new Error("Invalid input handler result");
 					}
 				} catch (err) {
 					this.emitError({
@@ -1619,9 +1645,13 @@ export class ExtensionRunner {
 						error: err instanceof Error ? err.message : String(err),
 						stack: err instanceof Error ? err.stack : undefined,
 					});
+					return { action: "cancel" };
+				} finally {
+					if (onAbort) cancellation.removeEventListener("abort", onAbort);
 				}
 			}
 		}
+		if (cancellation.aborted) return { action: "cancel" };
 		return currentText !== text || currentImages !== images
 			? { action: "transform", text: currentText, images: currentImages }
 			: { action: "continue" };

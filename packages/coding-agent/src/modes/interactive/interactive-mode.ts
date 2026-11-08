@@ -286,6 +286,7 @@ type ExtensionDialogComponent = Component & { dispose?(): void };
 
 type CompactionQueuedMessage = {
 	text: string;
+	images?: ImageContent[];
 	mode: "steer" | "followUp";
 };
 
@@ -676,6 +677,12 @@ export class InteractiveMode {
 
 	// Messages queued while compaction is running
 	private compactionQueuedMessages: CompactionQueuedMessage[] = [];
+	private flushingCompactionQueue = false;
+	private inputAdmissionEndCount = 0;
+	/** Raw attachments survive draft restoration; editor text alone cannot represent them. */
+	private editorImages: ImageContent[] = [];
+	/** Retained if a custom editor cannot restore a draft. Never drained automatically. */
+	private unrestoredInputDrafts: Array<{ text: string; images?: ImageContent[] }> = [];
 
 	// Shutdown state
 	private shutdownRequested = false;
@@ -1425,24 +1432,14 @@ export class InteractiveMode {
 
 		void this.maybeWarnAboutAnthropicSubscriptionAuth();
 
-		// Process initial messages
+		// Keep startup follow-ups in the TUI queue so cancelling the first admission restores them too.
+		this.pendingUserInputs = [...(initialMessages ?? []), ...this.pendingUserInputs];
 		if (initialMessage) {
 			try {
-				await this.session.prompt(initialMessage, { images: initialImages });
+				await this.promptFromEditor(initialMessage, { images: initialImages });
 			} catch (error: unknown) {
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 				this.showError(errorMessage);
-			}
-		}
-
-		if (initialMessages) {
-			for (const message of initialMessages) {
-				try {
-					await this.session.prompt(message);
-				} catch (error: unknown) {
-					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-					this.showError(errorMessage);
-				}
 			}
 		}
 
@@ -1450,7 +1447,7 @@ export class InteractiveMode {
 		while (true) {
 			const userInput = await this.getUserInput();
 			try {
-				await this.session.prompt(userInput);
+				await this.promptFromEditor(userInput);
 			} catch (error: unknown) {
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 				this.showError(errorMessage);
@@ -2491,6 +2488,8 @@ export class InteractiveMode {
 		this.pendingMessagesContainer.clear();
 		this.pendingBashComponents = [];
 		this.compactionQueuedMessages = [];
+		this.editorImages = [];
+		this.unrestoredInputDrafts = [];
 		this.streamingComponent = undefined;
 		this.streamingMessage = undefined;
 		this.pendingTools.clear();
@@ -2955,7 +2954,8 @@ export class InteractiveMode {
 				this.ui.requestRender();
 			},
 			setEditorText: (text) => {
-				this.editor.setText(text);
+				if (text) this.editor.setText(text);
+				else this.clearEditor();
 				this.ui.requestRender();
 			},
 			getEditorText: () => this.editor.getExpandedText?.() ?? this.editor.getText(),
@@ -3357,7 +3357,7 @@ export class InteractiveMode {
 		// Set up handlers on defaultEditor - they use this.editor for text access
 		// so they work correctly regardless of which editor is active
 		this.defaultEditor.onEscape = () => {
-			if (this.session.isStreaming || this.session.runSignal !== undefined) {
+			if (this.session.isInputPending || this.session.isStreaming || this.session.runSignal !== undefined) {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			} else if (this.session.isBashRunning) {
 				this.session.abortBash();
@@ -3488,6 +3488,10 @@ export class InteractiveMode {
 	private setupEditorSubmitHandler(): void {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
+			if (this.unrestoredInputDrafts.length > 0) {
+				this.restoreInputDrafts([], text);
+				return;
+			}
 			if (!text) return;
 
 			if (this.isBuiltInCommandOverride(text)) {
@@ -3665,7 +3669,7 @@ export class InteractiveMode {
 			}
 
 			// Queue input during compaction (extension commands execute immediately)
-			if (this.session.isCompacting) {
+			if (this.session.isInputPending || this.session.isCompacting) {
 				if (this.isExtensionCommand(text)) {
 					this.editor.addToHistory?.(text);
 					this.editor.setText("");
@@ -3681,7 +3685,7 @@ export class InteractiveMode {
 			if (this.session.isStreaming) {
 				this.editor.addToHistory?.(text);
 				this.editor.setText("");
-				await this.session.prompt(text, { streamingBehavior: "steer" });
+				await this.promptFromEditor(text, { streamingBehavior: "steer" });
 				this.updatePendingMessagesDisplay();
 				this.ui.requestRender();
 				return;
@@ -3718,6 +3722,18 @@ export class InteractiveMode {
 		if (event.type === "message_start" || event.type === "agent_settled") this.programResume?.reportIfNone();
 
 		switch (event.type) {
+			case "input_admission_end":
+				this.inputAdmissionEndCount++;
+				if (event.outcome === "cancelled" || event.outcome === "failed") {
+					this.restoreInputDrafts(
+						event.source === "interactive" ? [{ text: event.text, images: event.images }] : [],
+					);
+				} else {
+					void this.flushCompactionQueue();
+				}
+				await this.checkShutdownRequested();
+				break;
+
 			case "agent_start":
 				this.pendingTools.clear();
 				// Restore main escape handler if retry handler is still active
@@ -4046,7 +4062,7 @@ export class InteractiveMode {
 						this.chatContainer.addChild(new ThemedText(() => theme.fg("error", errorMessage), 1, 0));
 					}
 				}
-				void this.flushCompactionQueue({ willRetry: event.willRetry });
+				if (event.inputAdmissionId === undefined) void this.flushCompactionQueue({ willRetry: event.willRetry });
 				this.ui.requestRender();
 				break;
 			}
@@ -4868,7 +4884,7 @@ export class InteractiveMode {
 		if (!text) return;
 
 		// Queue input during compaction (extension commands execute immediately)
-		if (this.session.isCompacting) {
+		if (this.session.isInputPending || this.session.isCompacting) {
 			if (this.isExtensionCommand(text)) {
 				this.editor.addToHistory?.(text);
 				this.editor.setText("");
@@ -4884,7 +4900,7 @@ export class InteractiveMode {
 		if (this.session.isStreaming) {
 			this.editor.addToHistory?.(text);
 			this.editor.setText("");
-			await this.session.prompt(text, { streamingBehavior: "followUp" });
+			await this.promptFromEditor(text, { streamingBehavior: "followUp" });
 			this.updatePendingMessagesDisplay();
 			this.ui.requestRender();
 		}
@@ -5009,6 +5025,8 @@ export class InteractiveMode {
 	// =========================================================================
 
 	clearEditor(): void {
+		this.editorImages = [];
+		this.unrestoredInputDrafts = [];
 		this.editor.setText("");
 		this.ui.requestRender();
 	}
@@ -5135,6 +5153,11 @@ export class InteractiveMode {
 	}
 
 	private restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+		if (this.session.isInputPending) {
+			const count = this.compactionQueuedMessages.length + 1;
+			void this.session.abort();
+			return count;
+		}
 		const { steering, followUp } = this.clearAllQueues();
 		const allQueued = [...steering, ...followUp];
 		if (allQueued.length === 0) {
@@ -5156,7 +5179,8 @@ export class InteractiveMode {
 	}
 
 	private queueCompactionMessage(text: string, mode: "steer" | "followUp"): void {
-		this.compactionQueuedMessages.push({ text, mode });
+		this.compactionQueuedMessages.push({ text, mode, images: this.editorImages });
+		this.editorImages = [];
 		this.editor.addToHistory?.(text);
 		this.editor.setText("");
 		this.updatePendingMessagesDisplay();
@@ -5191,82 +5215,88 @@ export class InteractiveMode {
 	}
 
 	private async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
-		if (this.compactionQueuedMessages.length === 0) {
-			return;
-		}
-
-		const queuedMessages = [...this.compactionQueuedMessages];
-		this.compactionQueuedMessages = [];
-		this.updatePendingMessagesDisplay();
-
-		const restoreQueue = (error: unknown) => {
-			this.session.clearQueue();
-			this.compactionQueuedMessages = queuedMessages;
-			this.updatePendingMessagesDisplay();
-			this.showError(
-				`Failed to send queued message${queuedMessages.length > 1 ? "s" : ""}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-			);
-		};
-
+		if (this.flushingCompactionQueue || this.session.isInputPending || this.unrestoredInputDrafts.length > 0) return;
+		this.flushingCompactionQueue = true;
 		try {
-			if (options?.willRetry) {
-				// When retry is pending, queue messages for the retry turn
-				for (const message of queuedMessages) {
-					if (this.isExtensionCommand(message.text)) {
-						await this.session.prompt(message.text);
-					} else if (message.mode === "followUp") {
-						await this.session.followUp(message.text);
+			while (this.compactionQueuedMessages.length > 0 && !this.session.isInputPending) {
+				const message = this.compactionQueuedMessages.shift()!;
+				const endCount = this.inputAdmissionEndCount;
+				try {
+					if (options?.willRetry && !this.isExtensionCommand(message.text)) {
+						if (message.mode === "followUp") await this.session.followUp(message.text, message.images);
+						else await this.session.steer(message.text, message.images);
 					} else {
-						await this.session.steer(message.text);
+						await new Promise<void>((resolve, reject) => {
+							let admitted = false;
+							void this.session
+								.prompt(message.text, {
+									streamingBehavior: message.mode,
+									...(message.images?.length ? { images: message.images } : {}),
+									preflightResult: () => {
+										admitted = true;
+										resolve();
+									},
+								})
+								.then(resolve, (error: unknown) => {
+									if (!admitted) reject(error);
+									else
+										this.showError(
+											`Queued input execution failed: ${error instanceof Error ? error.message : String(error)}`,
+										);
+								});
+						});
 					}
+				} catch (error) {
+					if (endCount === this.inputAdmissionEndCount) this.restoreInputDrafts([message]);
+					this.showError(`Failed to send queued input: ${error instanceof Error ? error.message : String(error)}`);
+					break;
 				}
 				this.updatePendingMessagesDisplay();
-				return;
 			}
-
-			// Find first non-extension-command message to use as prompt
-			const firstPromptIndex = queuedMessages.findIndex((message) => !this.isExtensionCommand(message.text));
-			if (firstPromptIndex === -1) {
-				// All extension commands - execute them all
-				for (const message of queuedMessages) {
-					await this.session.prompt(message.text);
-				}
-				return;
-			}
-
-			// Execute any extension commands before the first prompt
-			const preCommands = queuedMessages.slice(0, firstPromptIndex);
-			const firstPrompt = queuedMessages[firstPromptIndex];
-			const rest = queuedMessages.slice(firstPromptIndex + 1);
-
-			for (const message of preCommands) {
-				await this.session.prompt(message.text);
-			}
-
-			// Start a prompt when idle, or queue it into a run still finishing compaction.
-			const promptPromise = this.session
-				.prompt(firstPrompt.text, { streamingBehavior: firstPrompt.mode })
-				.catch((error) => {
-					restoreQueue(error);
-				});
-
-			// Queue remaining messages
-			for (const message of rest) {
-				if (this.isExtensionCommand(message.text)) {
-					await this.session.prompt(message.text);
-				} else if (message.mode === "followUp") {
-					await this.session.followUp(message.text);
-				} else {
-					await this.session.steer(message.text);
-				}
-			}
-			this.updatePendingMessagesDisplay();
-			void promptPromise;
-		} catch (error) {
-			restoreQueue(error);
+		} finally {
+			this.flushingCompactionQueue = false;
 		}
+	}
+
+	private async promptFromEditor(
+		text: string,
+		options?: { images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" },
+	): Promise<void> {
+		const images = [...this.editorImages, ...(options?.images ?? [])];
+		this.editorImages = [];
+		const endCount = this.inputAdmissionEndCount;
+		try {
+			await this.session.prompt(text, { ...options, ...(images.length > 0 ? { images } : {}) });
+		} catch (error) {
+			if (endCount === this.inputAdmissionEndCount) this.restoreInputDrafts([{ text, images }]);
+			throw error;
+		}
+	}
+
+	private restoreInputDrafts(drafts: Array<{ text: string; images?: ImageContent[] }>, currentText?: string): void {
+		if (currentText?.trim()) this.unrestoredInputDrafts.push({ text: currentText });
+		this.unrestoredInputDrafts.push(
+			...drafts,
+			...this.compactionQueuedMessages,
+			...this.pendingUserInputs.map((text) => ({ text })),
+		);
+		this.compactionQueuedMessages = [];
+		this.pendingUserInputs = [];
+		try {
+			const current = currentText === undefined ? (this.editor.getExpandedText?.() ?? this.editor.getText()) : "";
+			const restored = [...this.unrestoredInputDrafts.map((draft) => draft.text), current]
+				.filter((text) => text.trim())
+				.join("\n\n");
+			this.editor.setText(restored);
+			this.editorImages.push(...this.unrestoredInputDrafts.flatMap((draft) => draft.images ?? []));
+			this.unrestoredInputDrafts = [];
+		} catch (error) {
+			this.showError(
+				`Could not restore input draft; retained for the next explicit submission: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		this.updatePendingMessagesDisplay();
+		this.ui.requestRender();
 	}
 
 	/** Move pending bash components from pending area to chat */

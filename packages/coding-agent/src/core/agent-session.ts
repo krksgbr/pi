@@ -237,6 +237,7 @@ export type AgentSessionEvent =
 			willRetry: boolean;
 	  }
 	| { type: "agent_settled"; aborted: boolean }
+	| InputAdmissionEndEvent
 	| {
 			type: "context_transition";
 			id: string;
@@ -248,7 +249,7 @@ export type AgentSessionEvent =
 			steering: readonly string[];
 			followUp: readonly string[];
 	  }
-	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" }
+	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow"; inputAdmissionId?: number }
 	| { type: "entry_appended"; entry: SessionEntry }
 	| { type: "session_info_changed"; name: string | undefined }
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
@@ -259,6 +260,8 @@ export type AgentSessionEvent =
 			aborted: boolean;
 			willRetry: boolean;
 			errorMessage?: string;
+			/** Present for input-requested compaction. Queues wait for input_admission_end, not this event. */
+			inputAdmissionId?: number;
 	  }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
@@ -280,6 +283,40 @@ export type AgentSessionEvent =
 
 /** Listener function for agent session events */
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
+
+/**
+ * An idle prompt's exclusive admission ended. `admitted` means its run is prepared,
+ * before the first agent request; `handled` means an extension consumed it. Neither
+ * needs draft restoration. `cancelled` and `failed` sent nothing: the TUI restores
+ * this original input ahead of queued submissions and the current editor draft.
+ * isInputPending is already false when listeners receive this event.
+ */
+export type InputAdmissionEndEvent = {
+	type: "input_admission_end";
+	id: number;
+	sessionId: string;
+	source: InputSource;
+	text: string;
+	images?: ImageContent[];
+} & InputAdmissionOutcome;
+
+type InputAdmissionOutcome =
+	| { outcome: "admitted" | "handled" }
+	| { outcome: "cancelled" | "failed"; errorMessage: string };
+
+type InputAdmission = {
+	id: number;
+	sessionId: string;
+	runner: ExtensionRunner;
+	model: AgentState["model"] | undefined;
+	text: string;
+	images?: ImageContent[];
+	source: InputSource;
+	controller: AbortController;
+	cleanup: () => void;
+};
+
+class InputCancelledError extends Error {}
 
 // ============================================================================
 // Types
@@ -512,6 +549,9 @@ export class AgentSession {
 	private _agentRunAbortController: AbortController | undefined;
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
+	private _inputAdmission: InputAdmission | undefined;
+	private _inputClosed = false;
+	private _nextInputAdmissionId = 0;
 
 	/** Tracks pending steering messages for UI display. Removed when delivered. */
 	private _steeringMessages: string[] = [];
@@ -1772,7 +1812,7 @@ export class AgentSession {
 	}
 
 	private _resolveIdleWaitIfIdle(): void {
-		if (!this.isIdle || !this._resolveIdleWait) {
+		if (!this.isIdle || this.isInputPending || !this._resolveIdleWait) {
 			return;
 		}
 		const resolve = this._resolveIdleWait;
@@ -2137,6 +2177,8 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
+		this._inputClosed = true;
+		this._cancelInputAdmission("Input cancelled by session disposal");
 		this._agentRunAbortController?.abort();
 		try {
 			this.abortRetry();
@@ -2223,6 +2265,11 @@ export class AgentSession {
 		return (
 			!this._isAgentRunActive && !isActiveContextTransitionState(this._contextTransitionState) && !this.isCompacting
 		);
+	}
+
+	/** An idle prompt owns input handlers, optional compaction and run preparation until input_admission_end. */
+	get isInputPending(): boolean {
+		return this._inputAdmission !== undefined;
 	}
 
 	get contextTransitionState(): ContextTransitionLifecycleState {
@@ -2647,18 +2694,80 @@ export class AgentSession {
 	// Prompting
 	// =========================================================================
 
+	private _beginInputAdmission(text: string, images: ImageContent[] | undefined, source: InputSource): InputAdmission {
+		const runner = this._extensionRunner;
+		const onInvalidate = () => this._cancelInputAdmission("Input cancelled by extension runtime invalidation");
+		const admission: InputAdmission = {
+			id: ++this._nextInputAdmissionId,
+			sessionId: this.sessionId,
+			runner,
+			model: this.model,
+			text,
+			images,
+			source,
+			controller: new AbortController(),
+			cleanup: () => runner.signal.removeEventListener("abort", onInvalidate),
+		};
+		this._inputAdmission = admission;
+		runner.signal.addEventListener("abort", onInvalidate, { once: true });
+		return admission;
+	}
+
+	private _assertInputAdmission(admission: InputAdmission, checkModel = true): void {
+		if (admission.controller.signal.aborted) throw admission.controller.signal.reason;
+		if (
+			this._inputAdmission !== admission ||
+			this._inputClosed ||
+			this.sessionId !== admission.sessionId ||
+			this._extensionRunner !== admission.runner ||
+			admission.runner.signal.aborted ||
+			(checkModel && this.model !== admission.model)
+		) {
+			throw new InputCancelledError("Input cancelled because its session, model or extension runtime changed");
+		}
+	}
+
+	private _endInputAdmission(admission: InputAdmission, outcome: InputAdmissionOutcome): void {
+		if (this._inputAdmission !== admission) return;
+		this._inputAdmission = undefined;
+		admission.cleanup();
+		if (outcome.outcome === "cancelled" || outcome.outcome === "failed") {
+			admission.controller.abort(new InputCancelledError(outcome.errorMessage));
+		}
+		this._emit({
+			type: "input_admission_end",
+			id: admission.id,
+			sessionId: admission.sessionId,
+			source: admission.source,
+			text: admission.text,
+			images: admission.images,
+			...outcome,
+		});
+		this._resolveIdleWaitIfIdle();
+	}
+
+	private _cancelInputAdmission(reason: string): void {
+		if (this._inputAdmission)
+			this._endInputAdmission(this._inputAdmission, { outcome: "cancelled", errorMessage: reason });
+	}
+
 	/**
 	 * Start a run from a user or custom message. The session counts as busy from here on, so
 	 * messages sent while before_agent_start handlers run are queued into this run instead of
 	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
-	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+	private async _startRun(
+		trigger: BeforeAgentStartTrigger,
+		onStarted?: () => void,
+		admission?: InputAdmission,
+	): Promise<void> {
 		this._isAgentRunActive = true;
 		this._agentRunAbortController = new AbortController();
 		let messages: AgentMessage[];
 		try {
-			messages = await this._prepareRun(trigger);
+			messages = await this._prepareRun(trigger, admission);
+			if (admission) this._assertInputAdmission(admission);
 		} catch (error) {
 			this._isAgentRunActive = false;
 			this._agentRunAbortController = undefined;
@@ -2671,6 +2780,7 @@ export class AgentSession {
 		// have while idle. No run exists yet, so they cannot split a tool call from its result.
 		this._flushPendingBashMessages();
 		this._flushPendingCustomMessages();
+		if (admission) this._endInputAdmission(admission, { outcome: "admitted" });
 		onStarted?.();
 
 		// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
@@ -2712,7 +2822,7 @@ export class AgentSession {
 	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
 	 * system patch first when the prompt changed.
 	 */
-	private async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
+	private async _prepareRun(trigger: BeforeAgentStartTrigger, admission?: InputAdmission): Promise<AgentMessage[]> {
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
 		const lastAssistant = this._findLastAssistantMessage();
@@ -2720,7 +2830,15 @@ export class AgentSession {
 			await this._checkCompaction(lastAssistant, false);
 		}
 
+		if (admission) this._assertInputAdmission(admission);
 		const result = await this._resolveBeforeAgentStart(trigger);
+		if (admission) {
+			this._assertInputAdmission(admission, false);
+			// before_agent_start may intentionally select a model; validate that selection too.
+			admission.model = this.model;
+			await this._validateModelAuth();
+			this._assertInputAdmission(admission);
+		}
 
 		const messages: AgentMessage[] = [];
 		if (trigger.messageType === "custom") {
@@ -2729,6 +2847,7 @@ export class AgentSession {
 			// Normalize images after before_agent_start so extension-driven model selection
 			// determines the resize profile used for the request and history.
 			const normalized = await this._normalizePromptImages(trigger.images);
+			if (admission) this._assertInputAdmission(admission);
 			const text =
 				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
 			messages.push({
@@ -2866,19 +2985,26 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
+		admission?: InputAdmission,
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
-		if (!this._extensionRunner.hasHandlers("input")) {
-			return { text, images };
+		const inputResult = await this._extensionRunner.emitInput(
+			text,
+			images,
+			source,
+			streamingBehavior,
+			admission?.controller.signal,
+		);
+		if (admission) this._assertInputAdmission(admission);
+		if (inputResult.action === "cancel") throw new InputCancelledError("Input cancelled");
+		if (inputResult.action === "handled") return undefined;
+		if (inputResult.action === "compact") {
+			if (!admission) throw new InputCancelledError("Input compaction requires an idle prompt");
+			await this._compact(undefined, admission);
+			this._assertInputAdmission(admission);
 		}
-
-		const inputResult = await this._extensionRunner.emitInput(text, images, source, streamingBehavior);
-		if (inputResult.action === "handled") {
-			return undefined;
-		}
-		if (inputResult.action === "transform") {
-			return { text: inputResult.text, images: inputResult.images ?? images };
-		}
-		return { text, images };
+		return inputResult.action === "transform" || inputResult.action === "compact"
+			? { text: inputResult.text, images: inputResult.images ?? images }
+			: { text, images };
 	}
 
 	private async _normalizePromptImages(
@@ -2931,92 +3057,88 @@ export class AgentSession {
 			}
 		}
 
-		if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
+		this._extensionRunner.assertActive();
+		if (this._inputClosed) throw new Error("Input is closed because this session is shutting down");
+		if (this.isInputPending)
+			throw new Error(
+				"An idle input admission is pending. Wait for input_admission_end before submitting another prompt.",
+			);
+		if (
+			this._compactionAbortController !== undefined ||
+			this._branchSummaryAbortController !== undefined ||
+			(!this.isStreaming && this.isCompacting)
+		) {
 			throw new Error(
 				"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
 			);
 		}
 
-		// Reserve the context through async input hooks and auth checks so tree navigation cannot
-		// start meanwhile (#9154).
-		this._promptPreflightCount++;
-		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
+		const admission = this.isStreaming
+			? undefined
+			: this._beginInputAdmission(text, options?.images, options?.source ?? "interactive");
 		try {
-			prepared = await this._preparePrompt(text, options);
-			if (!prepared) return;
-			// A prompt sent while a run streams is queued into it, without requiring a model and auth.
-			if (this.isStreaming) {
-				await this._queuePrompt(prepared.text, prepared.images, options);
-				return;
+			// Reserve the context through input hooks and auth checks so tree navigation
+			// cannot start meanwhile (#9154). _startRun marks the run active synchronously.
+			this._promptPreflightCount++;
+			let trigger: BeforeAgentStartTrigger | undefined;
+			try {
+				trigger = await this._preparePrompt(text, options, admission);
+			} finally {
+				this._promptPreflightCount--;
 			}
-			await this._validateModelAuth();
-		} finally {
-			this._promptPreflightCount--;
+			if (trigger) await this._startRun(trigger, () => preflightResult?.("started"), admission);
+			else if (admission) this._endInputAdmission(admission, { outcome: "handled" });
+		} catch (error) {
+			if (admission)
+				this._endInputAdmission(admission, {
+					outcome: error instanceof InputCancelledError ? "cancelled" : "failed",
+					errorMessage: error instanceof Error ? error.message : String(error),
+				});
+			throw error;
 		}
-		// Check again: validating auth and returning from the awaits above yield, so a prompt sent in
-		// the same tick may have started a run meanwhile (#12186). Starting a second run would fail in
-		// agent.prompt() after before_agent_start ran and nextTurn messages were consumed. No await
-		// separates this check from _startRun marking the run active, so only one prompt can start.
-		if (this.isStreaming) {
-			await this._queuePrompt(prepared.text, prepared.images, options);
-			return;
-		}
-		await this._startRun({ messageType: "user", prompt: prepared.text, images: prepared.images }, () =>
-			preflightResult?.("started"),
-		);
 	}
 
 	/**
-	 * Run input hooks and expand skills and templates.
-	 * Returns the expanded prompt, or undefined when an input handler handled it.
+	 * Run input hooks, expand templates, queue while streaming, and validate model and auth.
+	 * Returns the run trigger, or undefined when the prompt was handled or queued.
 	 */
 	private async _preparePrompt(
 		text: string,
 		options?: PromptOptions,
-	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
+		admission?: InputAdmission,
+	): Promise<BeforeAgentStartTrigger | undefined> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
-
-		// Emit input event for extension interception (before skill/template expansion)
 		const processedInput = await this._runInputHandlers(
 			text,
 			options?.images,
 			options?.source ?? "interactive",
 			this.isStreaming ? options?.streamingBehavior : undefined,
+			admission,
 		);
 		if (!processedInput) {
 			preflightResult?.("handled");
 			return undefined;
 		}
-		const { text: currentText, images: currentImages } = processedInput;
-
-		// Expand skill commands (/skill:name args) and prompt templates (/template args)
-		let expandedText = currentText;
+		let expandedText = processedInput.text;
 		if (expandPromptTemplates) {
 			expandedText = this._expandSkillCommand(expandedText);
 			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 		}
-
-		return { text: expandedText, images: currentImages };
-	}
-
-	/** Queue an expanded prompt into the active run by its streamingBehavior; throws without one. */
-	private async _queuePrompt(
-		text: string,
-		images: ImageContent[] | undefined,
-		options: PromptOptions | undefined,
-	): Promise<void> {
-		if (!options?.streamingBehavior) {
-			throw new Error(
-				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-			);
+		if (!admission && this.isStreaming) {
+			if (!options?.streamingBehavior) {
+				throw new Error(
+					"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+				);
+			}
+			if (options.streamingBehavior === "followUp") await this._queueFollowUp(expandedText, processedInput.images);
+			else await this._queueSteer(expandedText, processedInput.images);
+			preflightResult?.("queued");
+			return undefined;
 		}
-		if (options.streamingBehavior === "followUp") {
-			await this._queueFollowUp(text, images);
-		} else {
-			await this._queueSteer(text, images);
-		}
-		options.preflightResult?.("queued");
+		await this._validateModelAuth();
+		if (admission) this._assertInputAdmission(admission);
+		return { messageType: "user", prompt: expandedText, images: processedInput.images };
 	}
 
 	/**
@@ -3110,6 +3232,10 @@ export class AgentSession {
 		behavior: "steer" | "followUp",
 		source: InputSource,
 	): Promise<QueuedInputDisposition> {
+		if (this.isInputPending)
+			throw new Error("An idle input admission is pending. Wait for input_admission_end before queueing input.");
+		this._extensionRunner.assertActive();
+		if (this._inputClosed) throw new Error("Input is closed because this session is shutting down");
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
 		}
@@ -3306,6 +3432,9 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> | undefined {
+		if (options?.triggerTurn && options.deliverAs !== "nextTurn" && (this.isInputPending || this._inputClosed)) {
+			throw new Error("Cannot trigger a custom-message run while input admission is pending or closed.");
+		}
 		const appMessage = {
 			role: "custom" as const,
 			customType: message.customType,
@@ -3446,6 +3575,7 @@ export class AgentSession {
 	 * @param source Provenance for host-owned lifecycle cancellation. Defaults to an explicit user abort.
 	 */
 	async abort(source: AgentSessionAbortSource = "user"): Promise<void> {
+		this._cancelInputAdmission(`Input cancelled by ${source === "user" ? "user abort" : "parent shutdown"}`);
 		this._agentRunAbortController?.abort();
 		this.abortRetry();
 		this.abortCompaction();
@@ -3462,7 +3592,7 @@ export class AgentSession {
 	}
 
 	async waitForIdle(): Promise<void> {
-		if (this.isIdle) {
+		if (this.isIdle && !this.isInputPending) {
 			return;
 		}
 		await this._getIdleWaitPromise();
@@ -3775,8 +3905,18 @@ export class AgentSession {
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
 		await this.abort();
-		this._compactionAbortController = new AbortController();
-		this._emit({ type: "compaction_start", reason: "manual" });
+		return this._compact(customInstructions);
+	}
+
+	/** Input-requested compaction keeps its admission; public compact() cancels pending input first. */
+	private async _compact(customInstructions?: string, admission?: InputAdmission): Promise<CompactionResult> {
+		if (admission) this._assertInputAdmission(admission);
+		if (this.isCompacting) throw new Error("Compaction is already in progress");
+		const controller = new AbortController();
+		const onCancel = () => controller.abort(admission?.controller.signal.reason);
+		admission?.controller.signal.addEventListener("abort", onCancel, { once: true });
+		this._compactionAbortController = controller;
+		this._emit({ type: "compaction_start", reason: "manual", inputAdmissionId: admission?.id });
 		let fromExtension = false;
 		let cancelledByExtension = false;
 
@@ -3823,7 +3963,8 @@ export class AgentSession {
 					fromExtension = true;
 				}
 			}
-			this._compactionAbortController.signal.throwIfAborted();
+			if (admission) this._assertInputAdmission(admission);
+			controller.signal.throwIfAborted();
 			let summary: string;
 			let firstKeptEntryId: string;
 			let tokensBefore: number;
@@ -3853,9 +3994,8 @@ export class AgentSession {
 				details = result.details;
 			}
 
-			if (this._compactionAbortController.signal.aborted) {
-				throw new Error("Compaction cancelled");
-			}
+			if (admission) this._assertInputAdmission(admission);
+			controller.signal.throwIfAborted();
 
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
 			const newEntries = this.sessionManager.getEntries();
@@ -3885,10 +4025,12 @@ export class AgentSession {
 				usage,
 				details,
 			};
-			// compaction_end listeners may submit queued prompts, so expose idle state before notifying them.
+			if (admission) this._assertInputAdmission(admission);
+			// An owning input admission still holds the queue after compaction_end.
 			this._clearManualCompactionState();
 			this._emit({
 				type: "compaction_end",
+				inputAdmissionId: admission?.id,
 				reason: "manual",
 				result: compactionResult,
 				aborted: false,
@@ -3897,11 +4039,12 @@ export class AgentSession {
 			return compactionResult;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			const aborted = this._compactionAbortController.signal.aborted || cancelledByExtension;
+			const aborted = controller.signal.aborted || cancelledByExtension;
 			const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
 			this._clearManualCompactionState();
 			this._emit({
 				type: "compaction_end",
+				inputAdmissionId: admission?.id,
 				reason: "manual",
 				result: undefined,
 				aborted,
@@ -3915,8 +4058,10 @@ export class AgentSession {
 				willRetry: false,
 				fromExtension,
 			});
+			if (admission && aborted) throw new InputCancelledError("Compaction cancelled");
 			throw error;
 		} finally {
+			admission?.controller.signal.removeEventListener("abort", onCancel);
 			this._clearManualCompactionState();
 		}
 	}
@@ -3925,6 +4070,7 @@ export class AgentSession {
 	 * Cancel in-progress compaction (manual or auto).
 	 */
 	abortCompaction(): void {
+		this._cancelInputAdmission("Input cancelled by compaction abort");
 		this._compactionAbortController?.abort();
 		this._autoCompactionAbortController?.abort();
 	}
@@ -4473,6 +4619,8 @@ export class AgentSession {
 				},
 				hasPendingMessages: () => this.pendingMessageCount > 0,
 				shutdown: () => {
+					this._inputClosed = true;
+					this._cancelInputAdmission("Input cancelled by extension shutdown");
 					this._extensionShutdownHandler?.();
 				},
 				getContextUsage: () => this.getContextUsage(),
@@ -4691,6 +4839,7 @@ export class AgentSession {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
 
+		this._cancelInputAdmission("Input cancelled by extension reload");
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
 		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });

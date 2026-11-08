@@ -1244,13 +1244,23 @@ export interface InputEvent {
 	source: InputSource;
 	/** How the input will be delivered during streaming, or undefined when idle */
 	streamingBehavior?: "steer" | "followUp";
+	/** Idle admission cancellation, including abort and runtime replacement; undefined for streaming input. */
+	signal?: AbortSignal;
 }
 
-/** Result from input event handler */
+/**
+ * Input handlers transform a submission or consume it with `handled`. `cancel` instead
+ * rejects it without sending; interactive mode restores the original draft and images.
+ * `compact` ends the handler chain and asks AgentSession to compact existing history,
+ * then admit this same submission (including earlier transforms). It is valid only for
+ * an idle prompt, never steering/follow-up input. Do not resend the prompt yourself.
+ */
 export type InputEventResult =
 	| { action: "continue" }
 	| { action: "transform"; text: string; images?: ImageContent[] }
-	| { action: "handled" };
+	| { action: "handled" }
+	| { action: "compact" }
+	| { action: "cancel" };
 
 // ============================================================================
 // Tool Events

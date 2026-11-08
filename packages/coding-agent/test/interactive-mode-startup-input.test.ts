@@ -17,6 +17,7 @@ type SubmitContext = {
 	isBuiltInCommandOverride: (text: string) => boolean;
 	onInputCallback?: (text: string) => void;
 	pendingUserInputs: string[];
+	unrestoredInputDrafts: never[];
 };
 
 type InputContext = {
@@ -53,6 +54,7 @@ function createSubmitContext(): SubmitContext {
 		flushPendingBashComponents: vi.fn(),
 		isBuiltInCommandOverride: vi.fn(() => false),
 		pendingUserInputs: [],
+		unrestoredInputDrafts: [],
 	};
 }
 
