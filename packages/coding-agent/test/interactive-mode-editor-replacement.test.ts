@@ -55,8 +55,6 @@ function createFixture() {
 		extensionDialogs: [] as unknown[],
 		programStatus: { setBlocked: vi.fn() },
 		disposeActiveSelector: vi.fn(),
-		extensionDialogs: [] as unknown[],
-		programStatus: { setBlocked: vi.fn() },
 	};
 	// Extension-dialog helpers live on the prototype; bind them to this partial instance.
 	for (const method of [

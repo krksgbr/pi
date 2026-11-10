@@ -653,6 +653,7 @@ describe("configured self-update command", () => {
 		);
 
 		expect(command).toEqual({
+			kind: "package-manager",
 			command: "wrapper",
 			args: [
 				"install",

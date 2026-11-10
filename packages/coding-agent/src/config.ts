@@ -474,7 +474,7 @@ export function makeConfiguredSelfUpdateCommand(
 	const [command = "", ...args] = argv.map((arg) =>
 		arg.replace(/\{(packageName|version|installSpec)\}/g, (_, name: string) => values[name]),
 	);
-	return makeSelfUpdateCommandStep(command, args);
+	return { kind: "package-manager", ...makeSelfUpdateCommandStep(command, args) };
 }
 
 export function getSelfUpdateUnavailableInstruction(
