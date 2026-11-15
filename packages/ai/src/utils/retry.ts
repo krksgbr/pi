@@ -329,6 +329,15 @@ export async function retryAssistantCall(
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
 	const errorMessage = message.errorMessage;
+	if (
+		(message.api === "google-generative-ai" || message.api === "google-vertex") &&
+		message.rawStopReason &&
+		message.rawStopReason !== "STOP" &&
+		message.rawStopReason !== "MAX_TOKENS" &&
+		message.rawStopReason !== "CONTINUATION"
+	) {
+		return message.rawStopReason === "MALFORMED_RESPONSE";
+	}
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }

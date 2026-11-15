@@ -234,6 +234,9 @@ export const stream: StreamFunction<"google-generative-ai", GoogleOptions> = (
 				if (candidate?.finishReason) {
 					output.rawStopReason = candidate.finishReason;
 					output.stopReason = mapStopReason(candidate.finishReason);
+					if (output.stopReason === "error") {
+						output.errorMessage = `Provider stopped with: ${candidate.finishReason}${candidate.finishMessage ? `: ${candidate.finishMessage}` : ""}`;
+					}
 					if (output.content.some((b) => b.type === "toolCall") && output.stopReason === "stop") {
 						output.stopReason = "toolUse";
 					}
@@ -291,10 +294,7 @@ export const stream: StreamFunction<"google-generative-ai", GoogleOptions> = (
 				);
 			}
 			if (output.stopReason === "aborted" || output.stopReason === "error") {
-				const errorMessage = output.rawStopReason
-					? `Provider stopped with: ${output.rawStopReason}`
-					: "An unknown error occurred";
-				throw new Error(errorMessage);
+				throw new Error(output.errorMessage || "An unknown error occurred");
 			}
 
 			stream.push({ type: "done", reason: output.stopReason, message: output });

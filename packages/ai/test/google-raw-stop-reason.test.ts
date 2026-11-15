@@ -95,7 +95,7 @@ import { stream as streamGoogleVertex } from "../src/api/google-vertex.ts";
 import { getModel, normalizeContext } from "../src/compat.ts";
 import type { Api, Model, StreamOptions } from "../src/types.ts";
 import { formatUserAgent } from "../src/utils/identity.ts";
-import { isRetryableAssistantError } from "../src/utils/retry.ts";
+import { isRetryableAssistantError, retryAssistantCall } from "../src/utils/retry.ts";
 
 beforeEach(() => {
 	googleGenAiMock.streamChunks = undefined;
@@ -173,17 +173,54 @@ describe("Google raw stop reasons", () => {
 		},
 	];
 
-	// Regression for #12622: native Google MALFORMED_RESPONSE stops are retried like OpenRouter's.
-	it.each(adapters)("marks MALFORMED_RESPONSE as a retryable error for $name", async ({ createStream }) => {
-		googleGenAiMock.finishReason = "MALFORMED_RESPONSE";
-		googleGenAiMock.includeFunctionCall = false;
+	describe.each(adapters)("failed responses for $name", ({ createStream }) => {
+		it.each(["MALFORMED_RESPONSE", "FUTURE_FINISH_REASON", "SAFETY"])(
+			"preserves diagnostics and trailing usage for %s",
+			async (finishReason) => {
+				googleGenAiMock.streamChunks = [
+					{
+						responseId: "failed-response",
+						candidates: [
+							{
+								finishReason,
+								finishMessage: "The generated response could not be returned.",
+								content: {
+									parts: [{ functionCall: { id: "partial-call", name: "echo", args: { value: "partial" } } }],
+								},
+							},
+						],
+					},
+					{ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 } },
+				];
+				const stream = createStream();
+				const terminalEvents = [];
+				for await (const event of stream) {
+					if (event.type === "error" || event.type === "done") terminalEvents.push(event.type);
+				}
+				const message = await stream.result();
 
-		const message = await createStream().result();
+				expect(terminalEvents).toEqual(["error"]);
+				expect(message.stopReason).toBe("error");
+				expect(message.rawStopReason).toBe(finishReason);
+				expect(message.errorMessage).toBe(
+					`Provider stopped with: ${finishReason}: The generated response could not be returned.`,
+				);
+				expect(message.responseId).toBe("failed-response");
+				expect(message.usage).toMatchObject({ input: 10, output: 2, totalTokens: 12 });
+				expect(message.content.some((block) => block.type === "toolCall")).toBe(true);
+				expect(isRetryableAssistantError(message)).toBe(finishReason === "MALFORMED_RESPONSE");
+			},
+		);
 
-		expect(message.stopReason).toBe("error");
-		expect(message.rawStopReason).toBe("MALFORMED_RESPONSE");
-		expect(message.errorMessage).toBe("Provider stopped with: MALFORMED_RESPONSE");
-		expect(isRetryableAssistantError(message)).toBe(true);
+		it.each([true, false])("respects the retry budget with retries enabled=%s", async (enabled) => {
+			googleGenAiMock.finishReason = "MALFORMED_RESPONSE";
+			googleGenAiMock.includeFunctionCall = false;
+			const produce = vi.fn(() => createStream().result());
+			const message = await retryAssistantCall(produce, { enabled, maxRetries: 2, baseDelayMs: 0 }, undefined);
+
+			expect(produce).toHaveBeenCalledTimes(enabled ? 3 : 1);
+			expect(message.errorMessage).toBe("Provider stopped with: MALFORMED_RESPONSE");
+		});
 	});
 
 	it.each(adapters)("preserves MAX_TOKENS with a tool call as length for $name", async ({ createStream }) => {

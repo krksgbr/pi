@@ -19,6 +19,58 @@ const codexConnectionLimitError =
 	"Codex error: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.";
 
 describe("provider retry classification", () => {
+	it.each(["google-generative-ai", "google-vertex"] as const)(
+		"classifies structured Google failures for %s",
+		(api) => {
+			for (const rawStopReason of [
+				"MALFORMED_RESPONSE",
+				"SAFETY",
+				"FUTURE_FINISH_REASON",
+				"MALFORMED_FUNCTION_CALL",
+			]) {
+				const message = {
+					...fauxAssistantMessage("", {
+						stopReason: "error",
+						errorMessage: "Provider diagnostic mentions a server error",
+					}),
+					api,
+					rawStopReason,
+				};
+				expect(isRetryableAssistantError(message)).toBe(rawStopReason === "MALFORMED_RESPONSE");
+			}
+		},
+	);
+
+	it.each(["google-generative-ai", "google-vertex"] as const)(
+		"still retries transport failures after a successful %s finish reason",
+		(api) => {
+			for (const rawStopReason of ["STOP", "MAX_TOKENS", "CONTINUATION"]) {
+				expect(
+					isRetryableAssistantError({
+						...fauxAssistantMessage("", { stopReason: "error", errorMessage: "connection lost" }),
+						api,
+						rawStopReason,
+					}),
+				).toBe(true);
+			}
+		},
+	);
+
+	it("does not retry malformed responses from unrelated APIs or text alone", () => {
+		expect(
+			isRetryableAssistantError({
+				...fauxAssistantMessage("", { stopReason: "error", errorMessage: "MALFORMED_RESPONSE" }),
+				rawStopReason: "MALFORMED_RESPONSE",
+			}),
+		).toBe(false);
+		expect(
+			isRetryableAssistantError({
+				...fauxAssistantMessage("", { stopReason: "error", errorMessage: "MALFORMED_RESPONSE" }),
+				api: "google-generative-ai",
+			}),
+		).toBe(false);
+	});
+
 	// Regression for #12124: the Codex WebSocket lifetime limit is recoverable on a fresh connection.
 	it.each([codexConnectionLimitError, "Codex error: websocket_connection_limit_reached"])(
 		"matches the Codex websocket connection lifetime limit: %s",

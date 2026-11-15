@@ -4,7 +4,6 @@
 
 import {
 	type Content,
-	FinishReason,
 	FunctionCallingConfigMode,
 	type GenerateContentResponsePromptFeedback,
 	ThinkingLevel as GoogleSdkThinkingLevel,
@@ -583,40 +582,16 @@ export function formatGooglePromptBlockError(
 /**
  * Map Gemini FinishReason to our StopReason.
  */
-export function mapStopReason(reason: FinishReason): StopReason {
+export function mapStopReason(reason: string): StopReason {
 	switch (reason) {
-		case FinishReason.STOP:
+		case "STOP":
 			return "stop";
-		case FinishReason.MAX_TOKENS:
+		case "MAX_TOKENS":
 		// Per-request token limit reached before generation completed; pi does not resume with the continuation token.
-		case FinishReason.CONTINUATION:
+		case "CONTINUATION":
 			return "length";
-		case FinishReason.BLOCKLIST:
-		case FinishReason.PROHIBITED_CONTENT:
-		case FinishReason.SPII:
-		case FinishReason.SAFETY:
-		case FinishReason.IMAGE_SAFETY:
-		case FinishReason.IMAGE_PROHIBITED_CONTENT:
-		case FinishReason.IMAGE_RECITATION:
-		case FinishReason.IMAGE_OTHER:
-		case FinishReason.RECITATION:
-		case FinishReason.FINISH_REASON_UNSPECIFIED:
-		case FinishReason.OTHER:
-		case FinishReason.LANGUAGE:
-		case FinishReason.MALFORMED_FUNCTION_CALL:
-		case FinishReason.UNEXPECTED_TOOL_CALL:
-		case FinishReason.TOO_MANY_TOOL_CALLS:
-		case FinishReason.NO_IMAGE:
-		case FinishReason.MISSING_THOUGHT_SIGNATURE:
-		case FinishReason.MALFORMED_RESPONSE:
-		case FinishReason.ESCALATION:
-		case FinishReason.PUP_LIMITED_DISABLED:
-		case FinishReason.MODEL_ARMOR:
+		default:
 			return "error";
-		default: {
-			const _exhaustive: never = reason;
-			throw new Error(`Unhandled stop reason: ${_exhaustive}`);
-		}
 	}
 }
 
