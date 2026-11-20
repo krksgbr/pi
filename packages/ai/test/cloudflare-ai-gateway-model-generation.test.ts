@@ -49,7 +49,14 @@ describe("Cloudflare AI Gateway model generation", () => {
 
 		const result = spawnSync(
 			process.execPath,
-			["--import", pathToFileURL(preloadPath).href, "catalog/generate.ts", "--json-only", "--json-output", outputPath],
+			[
+				"--import",
+				pathToFileURL(preloadPath).href,
+				"catalog/generate.ts",
+				"--json-only",
+				"--json-output",
+				outputPath,
+			],
 			{ cwd: packageRoot, encoding: "utf8", timeout: 10_000 },
 		);
 
