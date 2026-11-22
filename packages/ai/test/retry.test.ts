@@ -1,7 +1,13 @@
 import { getEventListeners } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "../src/providers/faux.ts";
-import { isRetryableAssistantError, type RetryPolicy, retryAssistantCall, retryDelayMs } from "../src/utils/retry.ts";
+import {
+	assistantRetryDelayMs,
+	isRetryableAssistantError,
+	type RetryPolicy,
+	retryAssistantCall,
+	retryDelayMs,
+} from "../src/utils/retry.ts";
 
 const openAIExplicitRetryMessage =
 	"An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_******** in your message.";
@@ -340,6 +346,104 @@ describe("provider retry classification", () => {
 		'{"type":"error","error":{"type":"api_error","message":"Monthly quota exceeded"}}',
 	])("does not retry: %s", (errorMessage) => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
+	});
+});
+
+const geminiMinuteQuota = { quotaId: "GenerateContentPaidTierInputTokensPerModelPerMinute", quotaValue: "2000000" };
+const geminiDailyQuota = { quotaId: "GenerateRequestsPerDayPerProjectPerModel", quotaValue: "250" };
+
+function geminiQuotaError(
+	violations: readonly unknown[],
+	retryDelay?: string,
+	options?: { streamError?: boolean; message?: string; reason?: string },
+) {
+	const error = {
+		code: 429,
+		status: "RESOURCE_EXHAUSTED",
+		message: options?.message ?? "You exceeded your current quota, please check your plan and billing details.",
+		details: [
+			{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations },
+			...(retryDelay === undefined ? [] : [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay }]),
+			...(options?.reason ? [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: options.reason }] : []),
+		],
+	};
+	return {
+		...fauxAssistantMessage("", { stopReason: "error" }),
+		api: "google-generative-ai" as const,
+		errorMessage: `${options?.streamError ? "got status: RESOURCE_EXHAUSTED. " : ""}${JSON.stringify({ error })}`,
+	};
+}
+
+describe("Gemini quota retries", () => {
+	const policy: RetryPolicy = { enabled: true, maxRetries: 3, baseDelayMs: 2000 };
+
+	it.each([false, true])("honors Google RetryInfo (SSE error: %s)", async (streamError) => {
+		const failure = geminiQuotaError([geminiMinuteQuota], "31.437s", { streamError });
+		expect(isRetryableAssistantError(failure)).toBe(true);
+		vi.useFakeTimers();
+		try {
+			const success = fauxAssistantMessage("recovered");
+			const produce = vi.fn().mockResolvedValueOnce(failure).mockResolvedValueOnce(success);
+			const result = retryAssistantCall(produce, policy, undefined);
+			await vi.advanceTimersByTimeAsync(31436);
+			expect(produce).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(await result).toBe(success);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("uses local backoff when the hint is missing or shorter than the computed backoff", () => {
+		const requests = { quotaId: "GenerateRequestsPerMinutePerProjectPerModel", quotaValue: 1000 };
+		expect(assistantRetryDelayMs(geminiQuotaError([requests]), policy, 2)).toBe(4000);
+		expect(assistantRetryDelayMs(geminiQuotaError([requests], "3s"), policy, 2)).toBe(4000);
+	});
+
+	it.each([
+		["daily quota", [geminiDailyQuota]],
+		["mixed quotas", [geminiMinuteQuota, geminiDailyQuota]],
+		["zero quota", [{ ...geminiMinuteQuota, quotaValue: "0" }]],
+	])("does not retry %s even with RetryInfo", (_name, violations) => {
+		const failure = geminiQuotaError(violations, "2s");
+		expect(isRetryableAssistantError(failure)).toBe(false);
+		expect(assistantRetryDelayMs(failure, policy, 1)).toBeUndefined();
+	});
+
+	it.each([false, true])(
+		"honors a more precise wait in the Gemini error description (HTTP wrapper: %s)",
+		(wrapped) => {
+			const failure = geminiQuotaError([geminiMinuteQuota], "45s", {
+				message:
+					"You exceeded your current quota, please check your plan and billing details.\nPlease retry in 45.291952909s.",
+			});
+			if (wrapped) {
+				failure.errorMessage = JSON.stringify({
+					error: { code: 429, status: "Too Many Requests", message: failure.errorMessage },
+				});
+			}
+			expect(assistantRetryDelayMs(failure, policy, 1)).toBe(45292);
+			expect(assistantRetryDelayMs(failure, { ...policy, maxAgentDelayMs: 45000 }, 1)).toBeUndefined();
+		},
+	);
+
+	it.each([{ reason: "BILLING_DISABLED" }, { message: "Your prepayment credits are depleted." }])(
+		"does not retry a minute quota error that also reports a billing failure: %j",
+		(billing) => {
+			const failure = geminiQuotaError([geminiMinuteQuota], "31s", billing);
+			expect(assistantRetryDelayMs(failure, policy, 1)).toBeUndefined();
+		},
+	);
+
+	it("does not retry billing errors or wait beyond the configured cap", () => {
+		const minuteFailure = geminiQuotaError([geminiMinuteQuota], "31s");
+		const billingFailure = {
+			...minuteFailure,
+			errorMessage: '{"error":{"code":402,"message":"Your prepayment credits are depleted."}}',
+		};
+		expect(assistantRetryDelayMs(billingFailure, policy, 1)).toBeUndefined();
+		expect(assistantRetryDelayMs(minuteFailure, { ...policy, maxAgentDelayMs: 30000 }, 1)).toBeUndefined();
+		expect(assistantRetryDelayMs(minuteFailure, policy, 4)).toBeUndefined();
 	});
 });
 

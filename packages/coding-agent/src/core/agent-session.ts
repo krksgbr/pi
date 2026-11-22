@@ -33,13 +33,7 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import {
-	contentText,
-	getCurrentSystemMessage,
-	getCurrentTools,
-	retryDelayMs,
-	validateToolArguments,
-} from "@earendil-works/pi-ai";
+import { contentText, getCurrentSystemMessage, getCurrentTools, validateToolArguments } from "@earendil-works/pi-ai";
 import type {
 	Api,
 	AssistantMessage,
@@ -60,12 +54,12 @@ import {
 	getSupportedThinkingLevels,
 	isContextOverflow,
 	isRecoverableLength,
-	isRetryableAssistantError,
 	modelsAreEqual,
 	type RetryCallbacks,
 	resetApiProviders,
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
+import { assistantRetryDelayMs, type RetryPolicy } from "@earendil-works/pi-ai/utils/retry";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
@@ -1966,15 +1960,12 @@ export class AgentSession {
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
 		if (this._agentRunAbortRequested) return false;
-		const settings = this.settingsManager.getRetrySettings();
-		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
-			return false;
-		}
-
 		for (let i = event.messages.length - 1; i >= 0; i--) {
 			const message = event.messages[i];
 			if (message.role === "assistant") {
-				return this._isRetryableError(message as AssistantMessage);
+				return (
+					this._getRetryDelayMs(message as AssistantMessage, this.settingsManager.getRetrySettings()) !== undefined
+				);
 			}
 		}
 		return false;
@@ -2914,7 +2905,6 @@ export class AgentSession {
 			!this._agentRunAbortRequested &&
 			!this._activeContextTransition?.cancellation &&
 			message &&
-			this._isRetryableError(message) &&
 			(await this._prepareRetry(message))
 		) {
 			this._lastAssistantMessage = undefined;
@@ -2938,7 +2928,7 @@ export class AgentSession {
 		}
 		if (!message) return this.agent.hasQueuedMessages() ? "continue" : "ordinary";
 
-		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
+		if (await this._prepareRetry(message)) {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = message;
 			return this._agentRunAbortRequested ? "terminate" : "continue";
@@ -4880,14 +4870,11 @@ export class AgentSession {
 	// Auto-Retry
 	// =========================================================================
 
-	/**
-	 * Check if an error is retryable (overloaded, rate limit, server errors).
-	 * Context overflow errors are NOT retryable (handled by compaction instead).
-	 */
-	private _isRetryableError(message: AssistantMessage): boolean {
+	private _getRetryDelayMs(message: AssistantMessage, policy: RetryPolicy): number | undefined {
 		// Context overflow is handled by compaction, not retry.
-		if (isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)) return false;
-		return isRetryableAssistantError(message);
+		if (isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0))
+			return undefined;
+		return assistantRetryDelayMs(message, policy, this._retryAttempt + 1);
 	}
 
 	/**
@@ -4945,24 +4932,14 @@ export class AgentSession {
 	}
 
 	/**
-	 * Prepare a retryable error for continuation with exponential backoff.
+	 * Wait before continuing the agent, without adding failed responses to the model's context.
 	 * @returns true if the caller should continue the agent, false otherwise
 	 */
 	private async _prepareRetry(message: AssistantMessage): Promise<boolean> {
 		const settings = this.settingsManager.getRetrySettings();
-		if (!settings.enabled) {
-			return false;
-		}
-
+		const delayMs = this._getRetryDelayMs(message, settings);
+		if (delayMs === undefined) return false;
 		this._retryAttempt++;
-
-		if (this._retryAttempt > settings.maxRetries) {
-			// Preserve the completed attempt count so post-run handling can emit the final failure.
-			this._retryAttempt--;
-			return false;
-		}
-
-		const delayMs = retryDelayMs(settings, this._retryAttempt);
 
 		this._emit({
 			type: "auto_retry_start",
@@ -4975,7 +4952,6 @@ export class AgentSession {
 		// Keep the failed attempt in raw history while durably omitting it from model projection.
 		this._omitRecoveryAttempt(message);
 
-		// Wait with exponential backoff (abortable)
 		this._retryAbortController = new AbortController();
 		try {
 			await sleep(delayMs, this._retryAbortController.signal);

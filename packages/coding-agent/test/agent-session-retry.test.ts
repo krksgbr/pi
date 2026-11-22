@@ -60,6 +60,7 @@ describe("AgentSession retry", () => {
 		maxRetries?: number;
 		maxAgentDelayMs?: number;
 		delayAssistantMessageEndMs?: number;
+		failure?: Pick<AssistantMessage, "api" | "errorMessage">;
 	}) {
 		const failCount = options?.failCount ?? 1;
 		const maxRetries = options?.maxRetries ?? 3;
@@ -79,6 +80,7 @@ describe("AgentSession retry", () => {
 						const msg = createAssistantMessage("", {
 							stopReason: "error",
 							errorMessage: "overloaded_error",
+							...options?.failure,
 						});
 						stream.push({ type: "start", partial: msg });
 						stream.push({ type: "error", reason: "error", error: msg });
@@ -165,6 +167,44 @@ describe("AgentSession retry", () => {
 		await created.session.prompt("Test");
 
 		expect(delays).toEqual([1, 2, 4, 5]);
+	});
+
+	it.each([true, false])("reports and applies the Gemini retry decision (within wait cap: %s)", async (withinCap) => {
+		const created = await createSession({
+			maxAgentDelayMs: withinCap ? 50 : 10,
+			failure: {
+				api: "google-generative-ai",
+				errorMessage: JSON.stringify({
+					error: {
+						code: 429,
+						status: "RESOURCE_EXHAUSTED",
+						message: "You exceeded your current quota, please check your plan and billing details.",
+						details: [
+							{
+								"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+								violations: [
+									{ quotaId: "GenerateContentPaidTierInputTokensPerModelPerMinute", quotaValue: "2000000" },
+								],
+							},
+							{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "0.02s" },
+						],
+					},
+				}),
+			},
+		});
+		const retryFlags: Array<boolean | undefined> = [];
+		const delays: number[] = [];
+		created.session.subscribe((event) => {
+			if (event.type === "agent_end") retryFlags.push(event.willRetry);
+			if (event.type === "auto_retry_start") delays.push(event.delayMs);
+		});
+
+		await created.session.prompt("Test");
+
+		expect(created.getCallCount()).toBe(withinCap ? 2 : 1);
+		expect(retryFlags).toEqual(withinCap ? [true, false] : [false]);
+		expect(delays).toEqual(withinCap ? [20] : []);
+		if (withinCap) expect(created.session.getLastAssistantText()).toBe("Success");
 	});
 
 	it("prompt waits for retry completion even when assistant message_end handling is delayed", async () => {

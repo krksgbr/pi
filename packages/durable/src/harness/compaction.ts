@@ -2,7 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Draft } from "@earendil-works/chord/delta";
 import type { AssistantMessage, Message, ModelThinkingLevel, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
-import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
+import { assistantRetryDelayMs } from "@earendil-works/pi-ai/utils/retry";
 import { CompactionEntry } from "../entries.ts";
 import { defineTask } from "../tasks.ts";
 import type {
@@ -194,14 +194,8 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 			// An abort mark or close: the abort invocation or the reopened task handles the committed state.
 			runtime.signal.throwIfAborted();
 			const summary = summaryText(message);
-			const policy = runtime.settings.retry;
-			const retry =
-				message.stopReason === "error" &&
-				isRetryableAssistantError(message) &&
-				policy.enabled &&
-				attempt <= policy.maxRetries;
+			const delayMs = assistantRetryDelayMs(message, runtime.settings.retry, attempt);
 			const from = runtime.now();
-			const until = retry ? from + retryDelayMs(policy, attempt) : 0;
 			await runtime.commit(async (tx, current): Promise<Next> => {
 				await recordUsage(
 					tx,
@@ -212,7 +206,8 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 				);
 				const live = await tx.doc(LiveDoc, runtime.conversationId);
 				if (summary !== undefined) return placeSummary(tx, runtime, current, live, firstKept, summary);
-				if (retry) {
+				if (delayMs !== undefined) {
+					const until = from + delayMs;
 					const status = compactionStatus(live, runtime.taskId);
 					if (status !== undefined) status.retry = { from, at: until, error: message.errorMessage ?? "" };
 					const checkpoint = { phase: "retry", ...request, until } as const;

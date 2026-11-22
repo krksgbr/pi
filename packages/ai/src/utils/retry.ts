@@ -290,15 +290,14 @@ export async function retryAssistantCall(
 			return response;
 		}
 
-		// Non-retryable, or budget exhausted: return the final error message.
-		if (attempt >= maxAttempts || !isRetryableAssistantError(response)) {
+		const delayMs = assistantRetryDelayMs(response, policy, attempt + 1);
+		if (delayMs === undefined) {
 			if (lastRetry) await callbacks?.onRetryFinished?.(false, lastRetry.attempt, response.errorMessage);
 			return response;
 		}
 
 		attempt++;
 		lastRetry = { attempt, errorMessage: response.errorMessage || "Unknown error" };
-		const delayMs = retryDelayMs(policy!, attempt);
 		await callbacks?.onRetryScheduled?.(attempt, maxAttempts, delayMs, lastRetry.errorMessage);
 
 		// Normalize aborts during retry backoff to the same AssistantMessage shape as
@@ -327,7 +326,29 @@ export async function retryAssistantCall(
  * before restarting the assistant turn.
  */
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
-	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	return assistantRetryMinimumMs(message) !== undefined;
+}
+
+/**
+ * Return the greater of local backoff and the provider's minimum wait for a
+ * 1-indexed retry. Return no retry if the minimum exceeds the configured cap
+ * so callers don't send another request before the quota resets.
+ */
+export function assistantRetryDelayMs(
+	message: AssistantMessage,
+	policy: RetryPolicy | undefined,
+	attempt: number,
+): number | undefined {
+	if (!policy?.enabled || attempt > policy.maxRetries) return undefined;
+	const minimumMs = assistantRetryMinimumMs(message);
+	if (minimumMs === undefined || minimumMs > (policy.maxAgentDelayMs ?? DEFAULT_MAX_AGENT_RETRY_DELAY_MS)) {
+		return undefined;
+	}
+	return Math.max(minimumMs, retryDelayMs(policy, attempt));
+}
+
+function assistantRetryMinimumMs(message: AssistantMessage): number | undefined {
+	if (message.stopReason !== "error" || !message.errorMessage) return undefined;
 	const errorMessage = message.errorMessage;
 	if (
 		(message.api === "google-generative-ai" || message.api === "google-vertex") &&
@@ -336,8 +357,77 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean {
 		message.rawStopReason !== "MAX_TOKENS" &&
 		message.rawStopReason !== "CONTINUATION"
 	) {
-		return message.rawStopReason === "MALFORMED_RESPONSE";
+		return message.rawStopReason === "MALFORMED_RESPONSE" ? 0 : undefined;
 	}
-	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
-	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
+	if (message.api === "google-generative-ai") {
+		const quota = geminiQuotaError(errorMessage);
+		if (quota) return geminiMinuteRetryMinimumMs(quota);
+	}
+	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return undefined;
+	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage) ? 0 : undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
+}
+
+function geminiQuotaError(message: string): { details: readonly unknown[]; description: string } | undefined {
+	try {
+		// The SDK prefixes SSE errors and wraps HTTP bodies it reads as text.
+		const body: unknown = JSON.parse(message.replace(/^got status: RESOURCE_EXHAUSTED\. /, ""));
+		let error = asRecord(asRecord(body)?.error);
+		if (error?.code === 429 && error.status === "Too Many Requests" && typeof error.message === "string") {
+			const innerBody: unknown = JSON.parse(error.message);
+			error = asRecord(asRecord(innerBody)?.error);
+		}
+		if (error?.code !== 429 || error.status !== "RESOURCE_EXHAUSTED" || !Array.isArray(error.details))
+			return undefined;
+		const details: readonly unknown[] = error.details;
+		return details.some((item) => asRecord(item)?.["@type"] === "type.googleapis.com/google.rpc.QuotaFailure")
+			? { details, description: typeof error.message === "string" ? error.message : "" }
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function geminiMinuteRetryMinimumMs(quota: { details: readonly unknown[]; description: string }): number | undefined {
+	// Unlike Gemini's generic billing advice on 429s, depleted prepay cannot recover by waiting.
+	if (/prepayment credits are depleted/i.test(quota.description)) return undefined;
+	// The SDK body can give a more precise wait in the description than in RetryInfo.
+	const retrySeconds = /Please retry in (\d+(?:\.\d{1,9})?)s\b/.exec(quota.description)?.[1];
+	let minimumMs = retrySeconds === undefined ? 0 : Math.ceil(Number(retrySeconds) * 1000);
+	for (const item of quota.details) {
+		const detail = asRecord(item);
+		if (
+			detail?.["@type"] === "type.googleapis.com/google.rpc.ErrorInfo" &&
+			typeof detail.reason === "string" &&
+			/^(?:BILLING_|PREPAY)/.test(detail.reason)
+		)
+			return undefined;
+		if (detail?.["@type"] === "type.googleapis.com/google.rpc.QuotaFailure") {
+			if (!Array.isArray(detail.violations) || detail.violations.length === 0) return undefined;
+			for (const item of detail.violations) {
+				const violation = asRecord(item);
+				const quotaId = violation?.quotaId;
+				const limit = violation?.quotaValue;
+				// A mixed minute/daily response or a zero allowance cannot recover just by waiting a minute.
+				if (
+					(quotaId !== "GenerateContentPaidTierInputTokensPerModelPerMinute" &&
+						quotaId !== "GenerateRequestsPerMinutePerProjectPerModel") ||
+					(typeof limit !== "string" && typeof limit !== "number") ||
+					!Number.isSafeInteger(Number(limit)) ||
+					Number(limit) <= 0
+				)
+					return undefined;
+			}
+		} else if (
+			detail?.["@type"] === "type.googleapis.com/google.rpc.RetryInfo" &&
+			typeof detail.retryDelay === "string"
+		) {
+			const seconds = /^(\d+(?:\.\d{1,9})?)s$/.exec(detail.retryDelay)?.[1];
+			if (seconds !== undefined) minimumMs = Math.max(minimumMs, Math.ceil(Number(seconds) * 1000));
+		}
+	}
+	return minimumMs;
 }
