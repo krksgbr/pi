@@ -31,12 +31,12 @@ interface SystemOneImageUrlPart {
 
 /** TypeSafe System One request body without the transport-specific envelope. */
 export interface SystemOneWireRequest {
-	/** The context state, or with images a list of the images or their asset names followed by the state. */
+	/** The context state, optionally prefixed by image parts or asset names for some providers. */
 	state: unknown;
 	questions: Record<string, unknown>;
 	/** Images as System One assets, keyed by the names the state references. */
 	assets?: Record<string, SystemOneImageAsset>;
-	/** Images as data URLs, Clef's extension to System One. */
+	/** Top-level image data URLs used by Clef and Drex Max. */
 	images?: string[];
 }
 
@@ -44,8 +44,7 @@ export interface SystemOneWireRequest {
  * How a service takes images (`SystemOneCompat.imageInput`):
  * - `assets`: TypeSafe's `assets` map, `{ "<image-1>": { type: "image", format, data_base64 } }`,
  *   with the names placed before the state: `state: ["<image-1>", state]`. PNG and JPEG only.
- * - `images`: Clef's `images` list of data URLs, which the model reads before the state.
- *   PNG, JPEG, and WebP, at most four.
+ * - `images`: Clef and Drex Max read PNG, JPEG, and WebP data URLs before the state.
  * - `state-image-urls`: OpenRouter's form, data URL parts placed before the state:
  *   `state: [{ type: "image_url", image_url: { url } }, state]`. OpenRouter accepts this for every
  *   model, and drops `assets` silently.
@@ -53,7 +52,7 @@ export interface SystemOneWireRequest {
 export type SystemOneImageInput = NonNullable<SystemOneCompat["imageInput"]>;
 
 /** System One compatibility settings with every field resolved. */
-export type ResolvedSystemOneCompat = Required<SystemOneCompat>;
+export type ResolvedSystemOneCompat = Required<SystemOneCompat> & { maxDataUrlImages?: number };
 
 /** TypeSafe's opt-in header for its experimental image input. */
 const IMAGE_OPT_IN_HEADERS = { "TypeSafe-Danger-Zone-Images": "true" };
@@ -129,8 +128,7 @@ function parseAnswers(label: string, value: unknown, context: ClassifierContext)
 
 const ASSET_FORMATS: Record<string, SystemOneImageAsset["format"]> = { "image/png": "png", "image/jpeg": "jpeg" };
 const DATA_URL_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
-/** Clef accepts at most this many images per request. */
-const MAX_DATA_URL_IMAGES = 4;
+const CLEF_MAX_DATA_URL_IMAGES = 4;
 
 /** Adds the context images to `request` in the service's form. */
 function addImages(
@@ -139,12 +137,11 @@ function addImages(
 	input: SystemOneImageInput,
 	images: ImageContent[],
 	request: SystemOneWireRequest,
+	maxDataUrlImages = CLEF_MAX_DATA_URL_IMAGES,
 ): void {
 	if (input === "images") {
-		if (images.length > MAX_DATA_URL_IMAGES) {
-			throw new Error(
-				`${label} accepts at most ${MAX_DATA_URL_IMAGES} images for ${model.id}, got ${images.length}`,
-			);
+		if (images.length > maxDataUrlImages) {
+			throw new Error(`${label} accepts at most ${maxDataUrlImages} images for ${model.id}, got ${images.length}`);
 		}
 		request.images = images.map((image) => {
 			if (!DATA_URL_TYPES.has(image.mimeType)) {
@@ -216,7 +213,7 @@ export async function classifySystemOne(
 			}
 			const detected = transport.detectCompat(model);
 			const imageInput = model.compat?.imageInput ?? detected.imageInput;
-			addImages(transport.label, model, imageInput, context.images, request);
+			addImages(transport.label, model, imageInput, context.images, request, detected.maxDataUrlImages);
 			if (model.compat?.sendImageOptInHeader ?? detected.sendImageOptInHeader) {
 				requestOptions = { ...options, headers: { ...IMAGE_OPT_IN_HEADERS, ...options?.headers } };
 			}
