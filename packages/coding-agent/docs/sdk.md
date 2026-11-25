@@ -69,7 +69,7 @@ A steering message enters after the current assistant turn and its tool calls. A
 
 `abort()` stops the active operation and waits for the session to become idle. `waitForIdle()` waits without aborting it.
 
-`submitCustomMessage(message, options?)` accepts the same custom-message payload and delivery options as `sendCustomMessage()`, but resolves when the native input path accepts the message, without waiting for model execution. A triggering idle submission validates model/auth prerequisites and rejects during standalone compaction or after disposal. Execution failures after acceptance use normal session events; acceptance does not guarantee a reply or persistence across a crash.
+`submitCustomMessage(message, options?)` accepts the same custom-message payload and delivery options as `sendCustomMessage()`, but resolves on admission without waiting for model execution. During standalone compaction or while an idle prompt is being prepared, Pi accepts triggering messages into an in-memory queue. It routes them once compaction and prompt preparation have released input, using the requested delivery mode if a run is active. An idle wakeup still validates model and auth, which can happen after acceptance for a queued message. Failures after acceptance use normal session events. The queue does not survive session disposal.
 
 ## Subscribing to events
 

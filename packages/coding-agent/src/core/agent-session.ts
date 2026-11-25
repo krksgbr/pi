@@ -557,6 +557,8 @@ export class AgentSession {
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
 	private _pendingCustomMessages: CustomMessage[] = [];
+	/** Accepted triggering submissions held outside the agent queue until input can safely enter it. */
+	private readonly _deferredCustomSubmissions: Array<() => void> = [];
 
 	// Compaction state
 	private _compactionAbortController: AbortController | undefined = undefined;
@@ -2169,6 +2171,7 @@ export class AgentSession {
 	 */
 	dispose(): void {
 		this._inputClosed = true;
+		this._deferredCustomSubmissions.length = 0;
 		this._cancelInputAdmission("Input cancelled by session disposal");
 		this._agentRunAbortController?.abort();
 		try {
@@ -2734,6 +2737,7 @@ export class AgentSession {
 			images: admission.images,
 			...outcome,
 		});
+		this._drainDeferredCustomSubmissions();
 		this._resolveIdleWaitIfIdle();
 	}
 
@@ -3361,40 +3365,57 @@ export class AgentSession {
 
 	/**
 	 * Acknowledge native custom-message admission without waiting for execution.
-	 * Submission failures reject here; failures after admission use normal session events.
+	 * A triggering message is accepted into an in-memory queue during compaction or idle input preparation.
+	 * Failures after acceptance, including wakeup preflight for queued messages, use normal session events.
 	 */
 	async submitCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
 		const triggersRun = options?.triggerTurn === true && options.deliverAs !== "nextTurn";
+		const runner = this._extensionRunner;
 		const assertAvailable = () => {
-			this._extensionRunner.assertActive();
-			if (triggersRun && !this.isStreaming && this.isCompacting) {
-				throw new Error("Cannot submit a triggering message while compaction is in progress.");
+			runner.assertActive();
+			if (!triggersRun) return;
+			if (this._inputClosed) throw new Error("Input is closed because this session is shutting down");
+			if (this._branchSummaryAbortController) {
+				throw new Error("Cannot submit a triggering message while tree navigation is in progress.");
 			}
 		};
-		assertAvailable();
-		if (triggersRun) {
-			// Authentication can yield. Recheck authority, maintenance and the selected
-			// model before committing; concurrent submissions use the native queue.
-			while (!this.isStreaming) {
+		const reportFailure = (error: unknown) => {
+			runner.emitError({
+				extensionPath: "<runtime>",
+				event: "submit_message_execution",
+				error: error instanceof Error ? error.message : String(error),
+			});
+		};
+		const admit = async () => {
+			assertAvailable();
+			while (triggersRun) {
+				if (this._shouldDeferCustomSubmission()) {
+					this._deferredCustomSubmissions.push(() => void admit().catch(reportFailure));
+					return;
+				}
+				if (this.isStreaming) break;
 				const model = this.model;
 				await this._validateModelAuth();
+				// Authentication can yield while the session starts a run or compaction.
 				assertAvailable();
-				if (this.model === model) break;
+				if (!this._shouldDeferCustomSubmission() && this.model === model) break;
 			}
-		}
-		const execution = this._routeCustomMessage(message, options);
-		if (execution) {
-			void execution.catch((error) => {
-				this._extensionRunner.emitError({
-					extensionPath: "<runtime>",
-					event: "submit_message_execution",
-					error: error instanceof Error ? error.message : String(error),
-				});
-			});
-		}
+			void this._routeCustomMessage(message, options)?.catch(reportFailure);
+		};
+		await admit();
+	}
+
+	private _shouldDeferCustomSubmission(): boolean {
+		// An active run already owns the native steer/followUp queues during automatic compaction.
+		return this.isInputPending || this._compactionAbortController !== undefined;
+	}
+
+	private _drainDeferredCustomSubmissions(): void {
+		if (this._shouldDeferCustomSubmission()) return;
+		for (const submit of this._deferredCustomSubmissions.splice(0)) submit();
 	}
 
 	/**
@@ -4053,6 +4074,7 @@ export class AgentSession {
 		} finally {
 			admission?.controller.signal.removeEventListener("abort", onCancel);
 			this._clearManualCompactionState();
+			this._drainDeferredCustomSubmissions();
 		}
 	}
 

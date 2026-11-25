@@ -1,5 +1,5 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "../../src/core/extensions/index.ts";
@@ -315,52 +315,78 @@ describe("AgentSession submission acceptance", () => {
 		expect(outcome).toBe("rejected");
 	});
 
-	it("rejects a triggering submission while a standalone manual compaction is held", async () => {
-		const compactionStarted = createDeferred();
-		const compactionRelease = createDeferred();
-		const harness = await createHarness({
-			settings: { compaction: { keepRecentTokens: 1 } },
-			extensionFactories: [
-				(pi) => {
-					pi.on("session_before_compact", async (event) => {
-						compactionStarted.resolve();
-						await compactionRelease.promise;
-						return {
-							compaction: {
-								summary: "manual compacted",
-								firstKeptEntryId: event.preparation.firstKeptEntryId,
-								tokensBefore: event.preparation.tokensBefore,
-								details: {},
-							},
-						};
-					});
-				},
-			],
-		});
-		harnesses.push(harness);
-		harness.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
-		await harness.session.prompt("first");
-		await harness.session.prompt("second");
+	it.each([false, true])(
+		"admits during manual compaction (input-owned: %s) and delivers after it",
+		async (inputOwned) => {
+			const compactionStarted = createDeferred();
+			const compactionRelease = createDeferred();
+			const harness = await createHarness({
+				settings: { compaction: { keepRecentTokens: 1 } },
+				extensionFactories: [
+					(pi) => {
+						if (inputOwned) pi.on("input", () => ({ action: "compact" }));
+						pi.on("session_before_compact", async (event) => {
+							compactionStarted.resolve();
+							await compactionRelease.promise;
+							return {
+								compaction: {
+									summary: "manual compacted",
+									firstKeptEntryId: event.preparation.firstKeptEntryId,
+									tokensBefore: event.preparation.tokensBefore,
+									details: {},
+								},
+							};
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.sessionManager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+			harness.sessionManager.appendMessage(fauxAssistantMessage("one", { timestamp: 2 }));
+			harness.sessionManager.appendMessage({ role: "user", content: "second", timestamp: 3 });
+			harness.sessionManager.appendMessage(fauxAssistantMessage("two", { timestamp: 4 }));
+			harness.session.refreshContext();
 
-		const messagesBefore = harness.session.messages.length;
-		const compaction = harness.session.compact();
-		await compactionStarted.promise;
+			const payload = "queued during compaction";
+			const replyToSubmission: FauxResponseFactory = (context) => {
+				expect(context.messages.map(getMessageText)).toContain(payload);
+				return fauxAssistantMessage("reply to submission");
+			};
+			const replyToUser: FauxResponseFactory = (context) => {
+				expect(context.messages.map(getMessageText)).not.toContain(payload);
+				return fauxAssistantMessage("reply to user");
+			};
+			harness.setResponses(inputOwned ? [replyToUser, replyToSubmission] : [replyToSubmission]);
 
-		try {
-			await expect(
-				harness.session.submitCustomMessage(
-					{ customType: "blocked-compaction", content: "payload", display: true, details: {} },
-					{ triggerTurn: true },
-				),
-			).rejects.toThrow(/compaction/i);
-			expect(harness.session.isStreaming).toBe(false);
-			expect(harness.session.messages).toHaveLength(messagesBefore);
-			expect(harness.getPendingResponseCount()).toBe(0);
-		} finally {
-			compactionRelease.resolve();
-			await compaction;
-		}
-	});
+			const execution = inputOwned ? harness.session.prompt("compact before sending") : harness.session.compact();
+			await compactionStarted.promise;
+
+			try {
+				await harness.session.submitCustomMessage(
+					{ customType: "queued-compaction", content: payload, display: true },
+					{ triggerTurn: true, deliverAs: "followUp" },
+				);
+				expect(harness.session.isStreaming).toBe(false);
+				expect(harness.session.messages.some((message) => getMessageText(message) === payload)).toBe(false);
+				expect(harness.getPendingResponseCount()).toBe(inputOwned ? 2 : 1);
+			} finally {
+				compactionRelease.resolve();
+				await execution;
+				await harness.session.waitForIdle();
+			}
+			const entries = harness.sessionManager.getBranch();
+			const compactionIndex = entries.findIndex((entry) => entry.type === "compaction");
+			const submissions = entries.filter(
+				(entry) => entry.type === "custom_message" && entry.customType === "queued-compaction",
+			);
+			expect(compactionIndex).toBeGreaterThan(-1);
+			expect(submissions).toHaveLength(1);
+			expect(entries.indexOf(submissions[0]!)).toBeGreaterThan(compactionIndex);
+			expect(getAssistantTexts(harness).slice(inputOwned ? -2 : -1)).toEqual(
+				inputOwned ? ["reply to user", "reply to submission"] : ["reply to submission"],
+			);
+		},
+	);
 
 	it("keeps an accepted receipt resolved when the triggered turn ends in a provider error", async () => {
 		const harness = await createHarness({ settings: { retry: { enabled: false } } });

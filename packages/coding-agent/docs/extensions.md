@@ -1674,7 +1674,7 @@ await pi.submitMessage({
 }, { triggerTurn: true, deliverAs: "followUp" });
 ```
 
-A triggering message wakes an idle session or queues into an active run. Idle wakeup validates model and auth prerequisites; a disposed session or standalone compaction rejects the submission, and preflight rechecks state after awaiting authentication. `nextTurn` and nontriggering delivery keep `sendMessage()` semantics. Rejection reports the submission failure directly; failures after acceptance arrive through normal session events. Acceptance does not mean the model reads or answers the message, nor that it survives a process crash. `pi.sendMessage()` stays a void API.
+A triggering message wakes an idle session or queues into an active run. During standalone compaction or while an idle prompt is being prepared, the promise resolves when Pi queues the message in memory, not when those operations finish. Pi then routes the message using the original delivery mode. Waking an idle session still requires a model and valid auth; for a queued message, those checks may happen after acceptance. `nextTurn` and nontriggering delivery keep `sendMessage()` semantics. Rejection reports failure before admission; failures after acceptance arrive through normal session events. Acceptance does not guarantee a reply or persistence across session disposal. `pi.sendMessage()` stays a void API.
 
 ### pi.sendUserMessage(content, options?)
 
