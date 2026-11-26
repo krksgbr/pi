@@ -61,6 +61,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { assistantRetryDelayMs, type RetryPolicy } from "@earendil-works/pi-ai/utils/retry";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
+import { raceWithAbortSignal } from "../utils/abort.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
 import { sleep } from "../utils/sleep.ts";
@@ -628,6 +629,7 @@ export class AgentSession {
 	private _extensionErrorUnsubscriber?: () => void;
 	// Set by bindExtensions(): reload() restarts extensions only if the host started them.
 	private _extensionsBound = false;
+	private _extensionStartup?: Promise<void>;
 
 	private _modelRuntime: ModelRuntime;
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
@@ -2981,13 +2983,13 @@ export class AgentSession {
 		streamingBehavior?: "steer" | "followUp",
 		admission?: InputAdmission,
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
-		const inputResult = await this._extensionRunner.emitInput(
-			text,
-			images,
-			source,
-			streamingBehavior,
-			admission?.controller.signal,
-		);
+		const runner = this._extensionRunner;
+		if (this._extensionStartup) {
+			await raceWithAbortSignal(this._extensionStartup, admission?.controller.signal ?? runner.signal);
+			if (admission) this._assertInputAdmission(admission);
+			runner.assertActive();
+		}
+		const inputResult = await runner.emitInput(text, images, source, streamingBehavior, admission?.controller.signal);
 		if (admission) this._assertInputAdmission(admission);
 		if (inputResult.action === "cancel") throw new InputCancelledError("Input cancelled");
 		if (inputResult.action === "handled") return undefined;
@@ -4444,9 +4446,24 @@ export class AgentSession {
 
 		this._extensionsBound = true;
 		this._applyExtensionBindings(this._extensionRunner);
-		await this._extensionRunner.emit(this._sessionStartEvent);
-		this._extensionRunner.reportUnhandledMcpServers();
-		await this.extendResourcesFromExtensions(this._sessionStartEvent.reason === "reload" ? "reload" : "startup");
+		await this._startExtensions(this._sessionStartEvent);
+	}
+
+	private async _startExtensions(event: SessionStartEvent, beforeStart?: () => void | Promise<void>): Promise<void> {
+		const runner = this._extensionRunner;
+		// Publish readiness before invoking hooks: a startup handler can itself submit input.
+		const startup = Promise.resolve().then(async () => {
+			await beforeStart?.();
+			await runner.emit(event);
+			runner.reportUnhandledMcpServers();
+			await this.extendResourcesFromExtensions(event.reason === "reload" ? "reload" : "startup");
+		});
+		this._extensionStartup = startup;
+		try {
+			await startup;
+		} finally {
+			if (this._extensionStartup === startup) this._extensionStartup = undefined;
+		}
 	}
 
 	private async extendResourcesFromExtensions(reason: "startup" | "reload"): Promise<void> {
@@ -4881,10 +4898,7 @@ export class AgentSession {
 		});
 
 		if (this._extensionsBound) {
-			await options?.beforeSessionStart?.();
-			await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
-			this._extensionRunner.reportUnhandledMcpServers();
-			await this.extendResourcesFromExtensions("reload");
+			await this._startExtensions({ type: "session_start", reason: "reload" }, options?.beforeSessionStart);
 		}
 	}
 

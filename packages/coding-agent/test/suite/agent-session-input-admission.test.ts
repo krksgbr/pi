@@ -24,6 +24,55 @@ describe("idle input admission", () => {
 		for (const harness of harnesses) harness.cleanup();
 	});
 
+	it.each(["submit", "abort"] as const)("can %s input while extension startup is pending", async (mode) => {
+		const startupEntered = gate<void>();
+		const releaseStartup = gate<void>();
+		let ready = false;
+		let inputCalls = 0;
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_start", async () => {
+						startupEntered.resolve();
+						await releaseStartup.promise;
+					});
+				},
+				(pi) => {
+					pi.on("session_start", () => {
+						ready = true;
+					});
+					pi.on("input", () => {
+						inputCalls++;
+						if (!ready) throw new Error("input ran before session_start");
+						return { action: "transform", text: "transformed" };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("reply")]);
+		const startup = harness.session.bindExtensions({});
+		await startupEntered.promise;
+		const execution = harness.session.prompt("early input").catch((error: unknown) => error);
+		try {
+			expect(inputCalls).toBe(0);
+			expect(harness.session.isInputPending).toBe(true);
+			if (mode === "abort") {
+				await harness.session.abort();
+				expect(await execution).toBeInstanceOf(Error);
+			}
+		} finally {
+			releaseStartup.resolve();
+			await startup;
+			await execution;
+		}
+		expect(inputCalls).toBe(mode === "abort" ? 0 : 1);
+		expect(getUserTexts(harness)).toEqual(mode === "abort" ? [] : ["transformed"]);
+		expect(harness.eventsOfType("input_admission_end")).toEqual([
+			expect.objectContaining({ outcome: mode === "abort" ? "cancelled" : "admitted", text: "early input" }),
+		]);
+	});
+
 	it("owns A through real faux-provider compaction; B/C cannot bypass it", async () => {
 		const summaryStarted = gate<void>();
 		const summary = gate<void>();
