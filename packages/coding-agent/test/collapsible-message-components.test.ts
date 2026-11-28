@@ -37,7 +37,7 @@ function clickRow(component: Box, marker: string): void {
 describe("collapsible message components", () => {
 	beforeAll(() => initTheme("dark"));
 
-	test("toggles a compaction summary when clicked", () => {
+	test("shows compaction as one line until expanded by click or the tools toggle", () => {
 		const component = new CompactionSummaryMessageComponent({
 			role: "compactionSummary",
 			summary: "compaction details",
@@ -45,11 +45,19 @@ describe("collapsible message components", () => {
 			timestamp: Date.now(),
 		});
 
-		expect(renderText(component)).not.toContain("compaction details");
-		clickRow(component, "[compaction]");
+		const collapsed = `Compacted from ${(1234).toLocaleString()} tokens`;
+		expect(component.render(WIDTH).map((line) => stripAnsi(line).trim())).toEqual([
+			expect.stringContaining(collapsed),
+		]);
+		expect(component.render(18)).toHaveLength(1);
+
+		clickRow(component, collapsed);
 		expect(renderText(component)).toContain("compaction details");
 		clickRow(component, "[compaction]");
 		expect(renderText(component)).not.toContain("compaction details");
+
+		component.setExpanded(true);
+		expect(renderText(component)).toContain("compaction details");
 	});
 
 	test("toggles a branch summary when clicked", () => {

@@ -418,17 +418,17 @@ function formatCallSummary(calls: readonly CodemodeNestedCall[]): string {
 	return `Tool calls made before the failure (they are not undone): ${calls.map((call) => `${call.name} (${call.status})`).join(", ")}`;
 }
 
-function formatError(result: Extract<CodemodeResult, { ok: false }>, calls: readonly CodemodeNestedCall[]): string {
-	const { error } = result;
-	const head =
-		error.kind === "script"
-			? (error.stack ?? `${error.name ?? "Error"}: ${error.message}`)
-			: error.kind === "timeout"
-				? `Script timed out: ${error.message}`
-				: error.kind === "aborted"
-					? `Script aborted: ${error.message}`
-					: `Script sandbox failed: ${error.message}`;
-	return `${head}\n\n${formatCallSummary(calls)}`;
+function describeError(error: Extract<CodemodeResult, { ok: false }>["error"]): string {
+	switch (error.kind) {
+		case "script":
+			return `${error.name ?? "Error"}: ${error.message}`;
+		case "timeout":
+			return `Script timed out: ${error.message}`;
+		case "aborted":
+			return `Script aborted: ${error.message}`;
+		case "sandbox":
+			return `Script sandbox failed: ${error.message}`;
+	}
 }
 
 /** Write the full text output to a temp file, like bash does for truncated output. */
@@ -555,8 +555,6 @@ export async function executeCodemode(
 
 	const snapshot = (): CodemodeToolDetails => ({ calls: calls.map((call) => ({ ...call })) });
 	const publish = () => onUpdate?.({ content: [], details: snapshot() });
-	// Show the script as running before its first nested call, so the row's timer starts.
-	publish();
 
 	const callable = ctx ? getCodemodeCallableTools(ctx.tools) : [];
 	// ALL_TOOLS entries carry the declaration.
@@ -620,7 +618,7 @@ export async function executeCodemode(
 				{ type: "text", text: `Script failed\nWall time ${waited} seconds\nOutput:\n` },
 				{ type: "text", text: `Script error:\n${error}\n\nThe script did not start.` },
 			],
-			details: snapshot(),
+			details: { ...snapshot(), scriptError: truncateText(error, ERROR_PREVIEW_CHARS) },
 			isError: true,
 		};
 	}
@@ -687,7 +685,11 @@ export async function executeCodemode(
 		if (result.value !== undefined) scriptOutput.push({ type: "text", text: valueText(result.value) });
 	}
 	const items = formatOutput(scriptOutput);
-	if (!result.ok) items.push({ type: "text", text: `Script error:\n${formatError(result, calls)}` });
+	const scriptError = result.ok ? undefined : describeError(result.error);
+	if (!result.ok) {
+		const errorText = (result.error.kind === "script" ? result.error.stack : undefined) ?? scriptError;
+		items.push({ type: "text", text: `Script error:\n${errorText}\n\n${formatCallSummary(calls)}` });
+	}
 	if (generatedImages > 0 && !items.some((item) => item.type === "image")) {
 		items.push({
 			type: "text",
@@ -705,6 +707,7 @@ export async function executeCodemode(
 	const wallTime = ((performance.now() - startedAt) / 1000).toFixed(1);
 	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;
 	const details = snapshot();
+	if (scriptError) details.scriptError = truncateText(scriptError, ERROR_PREVIEW_CHARS);
 	if (truncated.fullOutputPath) details.fullOutputPath = truncated.fullOutputPath;
 	return {
 		content: [{ type: "text", text: header }, ...output],

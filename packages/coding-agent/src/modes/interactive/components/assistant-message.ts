@@ -7,8 +7,11 @@ import {
 	MouseRegion,
 	Spacer,
 	Text,
+	TruncatedText,
+	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
+import { stripAnsi } from "../../../utils/ansi.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
 
@@ -43,6 +46,7 @@ export class AssistantMessageComponent extends Container {
 	private thinkingVisibilityOverrides = new Map<number, boolean>();
 	private markdownSlots: MarkdownSlot[] = [];
 	private zoneLines?: { source: readonly string[]; lines: string[] };
+	private speakerShown = false;
 
 	constructor(
 		message?: AssistantMessage,
@@ -104,7 +108,13 @@ export class AssistantMessageComponent extends Container {
 		}
 	}
 
+	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
+		this.speakerShown = false;
+		return super.handleMouse(event);
+	}
+
 	override render(width: number): readonly string[] {
+		this.speakerShown = false;
 		const lines = super.render(width);
 		if (this.hasToolCalls || lines.length === 0) {
 			return lines;
@@ -148,7 +158,9 @@ export class AssistantMessageComponent extends Container {
 			this.contentContainer.addChild(child);
 		};
 
-		// Render content in order
+		// Each layout pass visits the blocks in transcript order, so comments and Markdown
+		// suppressed by a transformer cannot claim the speaker row from a later visible block.
+		const speaker = new TruncatedText(theme.bold(theme.fg("text", "Pi")), this.outputPad);
 		let thinkingRunIndex = 0;
 		for (let i = 0; i < message.content.length; i++) {
 			const content = message.content[i];
@@ -156,22 +168,34 @@ export class AssistantMessageComponent extends Container {
 				// Assistant text messages with no background - trim the text
 				// Set paddingY=0 to avoid extra spacing before tool executions
 				const text = content.text.trim();
-				addVisibleChild(
-					markdownBlock(
-						"text",
-						text,
-						() =>
-							new Markdown(text, this.outputPad, 0, this.markdownTheme, undefined, {
-								transform: createMarkdownTransform(
-									"assistant",
-									() => this.isStreaming,
-									this.markdownTransformers,
-									this.messageId,
-									this.timestamp,
-								),
-							}),
-					),
+				const prose = markdownBlock(
+					"text",
+					text,
+					() =>
+						new Markdown(text, this.outputPad, 0, this.markdownTheme, undefined, {
+							transform: createMarkdownTransform(
+								"assistant",
+								() => this.isStreaming,
+								this.markdownTransformers,
+								this.messageId,
+								this.timestamp,
+							),
+						}),
 				);
+				let labeled: { source: readonly string[]; lines: readonly string[] } | undefined;
+				addVisibleChild({
+					render: (width) => {
+						const lines = prose.render(width);
+						if (this.speakerShown) return lines;
+						if (labeled?.source !== lines) {
+							if (!lines.some((line) => stripAnsi(line).trim())) return lines;
+							labeled = { source: lines, lines: speaker.render(width).concat(lines) };
+						}
+						this.speakerShown = true;
+						return labeled.lines;
+					},
+					invalidate: () => prose.invalidate(),
+				});
 			} else if (content.type === "thinking") {
 				const thinkingBlocks: string[] = [];
 				for (; i < message.content.length; i++) {
@@ -207,7 +231,9 @@ export class AssistantMessageComponent extends Container {
 									thinking,
 									this.outputPad,
 									0,
-									this.markdownTheme,
+									// Reasoning summaries often arrive entirely in **strong**. Reserve that
+									// weight for the answer; keep reasoning readable in its own quieter color.
+									{ ...this.markdownTheme, bold: (text) => text },
 									{
 										color: (text: string) => theme.fg("thinkingText", text),
 										italic: true,

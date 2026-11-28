@@ -119,6 +119,8 @@ export interface CodemodeNestedCall {
 
 export interface CodemodeToolDetails {
 	calls: CodemodeNestedCall[];
+	/** Bounded script failure reason for the transcript, independent of the output budget. */
+	scriptError?: string;
 	/** Temp file with the full text output, when the output was truncated. */
 	fullOutputPath?: string;
 }
@@ -259,9 +261,11 @@ export function createCodemodeToolDefinition(
 		reachesTools: () => [],
 		// Capable models write the script as raw text instead of a JSON-escaped string.
 		constrainedSampling: { type: "grammar", variants: { openai_lark: CODEMODE_SOURCE_GRAMMAR } },
-		// The sandbox (worker, QuickJS wasm) loads on the first call, not at startup.
-		execute: async (toolCallId, params, signal, onUpdate, ctx) =>
-			(await loadCodemodeExecutor()).executeCodemode(toolCallId, params, signal, onUpdate, ctx, options),
+		execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+			// Publish progress before loading the sandbox on first use, including for scripts with no nested calls.
+			onUpdate?.({ content: [], details: { calls: [] } });
+			return (await loadCodemodeExecutor()).executeCodemode(toolCallId, params, signal, onUpdate, ctx, options);
+		},
 		...codemodeRenderers,
 	};
 }

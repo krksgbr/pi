@@ -113,10 +113,11 @@ describe("AssistantMessageComponent", () => {
 			createAssistantMessage([{ type: "thinking", thinking: "private reasoning" }], { stopReason: "length" }),
 			true,
 		);
-		const rendered = component.render(80).join("\n");
+		const rendered = stripAnsi(component.render(80).join("\n"));
 
 		expect(rendered).toContain("Thinking...");
 		expect(rendered).toContain("Response was truncated before completion.");
+		expect(rendered).not.toMatch(/^\s*Pi\s*$/m);
 	});
 
 	test("coalesces adjacent thinking blocks into one hidden thinking label", () => {
@@ -163,7 +164,7 @@ describe("AssistantMessageComponent", () => {
 			undefined,
 			"",
 		);
-		expect(withText.render(80).map((line) => stripAnsi(line).trim())).toEqual(["", "answer"]);
+		expect(withText.render(80).map((line) => stripAnsi(line).trim())).toEqual(["", "Pi", "answer"]);
 	});
 
 	test("keeps label row and spacing for hidden thinking with a label", () => {
@@ -176,7 +177,41 @@ describe("AssistantMessageComponent", () => {
 			]),
 			true,
 		);
-		expect(component.render(80).map((line) => stripAnsi(line).trim())).toEqual(["", "Thinking...", "", "answer"]);
+		expect(component.render(80).map((line) => stripAnsi(line).trim())).toEqual([
+			"",
+			"Thinking...",
+			"",
+			"Pi",
+			"answer",
+		]);
+	});
+
+	test("labels the first visible prose once as mixed assistant content streams in", () => {
+		initTheme("dark");
+		const toolCall = { type: "toolCall" as const, id: "tool-1", name: "read", arguments: {} };
+		const hidden = { type: "text" as const, text: "placeholder" };
+		const component = new AssistantMessageComponent(undefined, false, undefined, "Thinking...", 1, [
+			(markdown) => (markdown === "placeholder" ? "" : markdown),
+		]);
+		const lines = () => component.render(80).map((line) => stripAnsi(line).trim());
+
+		component.updateContent(createAssistantMessage([toolCall]), true);
+		expect(lines()).toEqual([]);
+
+		component.updateContent(createAssistantMessage([toolCall, hidden]), true);
+		expect(lines()).not.toContain("Pi");
+
+		component.updateContent(
+			createAssistantMessage([
+				toolCall,
+				hidden,
+				{ type: "thinking", thinking: "reasoning" },
+				{ type: "text", text: "An *answer*" },
+				{ type: "text", text: "More prose" },
+			]),
+			false,
+		);
+		expect(lines()).toEqual(["", "reasoning", "", "Pi", "An answer", "More prose"]);
 	});
 
 	test("collapses individual thinking runs when clicked", () => {
@@ -189,29 +224,35 @@ describe("AssistantMessageComponent", () => {
 			]),
 		);
 		const width = 80;
-		const lines = component.render(width);
-		const firstThinkingRow = lines.findIndex((line) => stripAnsi(line).includes("first reasoning"));
-		expect(firstThinkingRow).toBeGreaterThanOrEqual(0);
-		const event: TuiMouseEvent = {
-			type: "click",
-			button: "left",
-			x: 1,
-			y: firstThinkingRow,
-			screenX: 1,
-			screenY: firstThinkingRow,
-			width,
-			height: lines.length,
-			shift: false,
-			alt: false,
-			ctrl: false,
-			clickCount: 1,
+		const clickThinking = (text: string) => {
+			const lines = component.render(width);
+			const row = lines.findIndex((line) => stripAnsi(line).includes(text));
+			expect(row).toBeGreaterThanOrEqual(0);
+			const event: TuiMouseEvent = {
+				type: "click",
+				button: "left",
+				x: 1,
+				y: row,
+				screenX: 1,
+				screenY: row,
+				width,
+				height: lines.length,
+				shift: false,
+				alt: false,
+				ctrl: false,
+				clickCount: 1,
+			};
+			expect(component.handleMouse(event)?.handled).toBe(true);
 		};
-		expect(component.handleMouse(event)?.handled).toBe(true);
 
+		clickThinking("second reasoning");
 		const collapsed = stripAnsi(component.render(width).join("\n"));
-		expect(collapsed).not.toContain("first reasoning");
+		expect(collapsed).toContain("first reasoning");
 		expect(collapsed).toContain("Thinking...");
-		expect(collapsed).toContain("second reasoning");
+		expect(collapsed).not.toContain("second reasoning");
+
+		clickThinking("Thinking...");
+		expect(stripAnsi(component.render(width).join("\n"))).toContain("second reasoning");
 	});
 
 	test("uses configured output padding for text and thinking", () => {

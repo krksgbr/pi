@@ -1,7 +1,7 @@
 import type { TUI } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeRenderers } from "../src/core/tools/renderers/write.ts";
-import { codemodeRenderers } from "../src/extensions/codemode/renderer.ts";
+import { createCodemodeToolDefinition } from "../src/extensions/codemode/tool.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { CodeHighlighter, highlightCode, initTheme } from "../src/modes/interactive/theme/theme.ts";
 import * as syntaxHighlight from "../src/utils/syntax-highlight.ts";
@@ -29,7 +29,7 @@ describe("CodeHighlighter", () => {
 		expect(highlighter.highlight(code, "javascript")).not.toEqual(light);
 	});
 
-	it("codemode highlights the script once across progress, timer ticks, expanding and completion", () => {
+	it("codemode highlights only on expansion and reuses it across timer ticks and completion", () => {
 		vi.useFakeTimers();
 		const highlight = vi.spyOn(syntaxHighlight, "highlight");
 		const row = new ToolExecutionComponent(
@@ -37,15 +37,16 @@ describe("CodeHighlighter", () => {
 			"c",
 			{ code: "await tools.read({});" },
 			{},
-			codemodeRenderers,
+			createCodemodeToolDefinition(),
 			tui,
 			"/",
 		);
 		row.setArgsComplete();
 		row.markExecutionStarted();
 		row.updateResult({ content: [], details: { calls: [] }, isError: false }, true);
-		vi.advanceTimersByTime(2_000);
+		expect(highlight).not.toHaveBeenCalled();
 		row.setExpanded(true);
+		vi.advanceTimersByTime(2_000);
 		row.updateResult({ content: [{ type: "text", text: "done" }], details: { calls: [] }, isError: false }, false);
 		row.render(80);
 		expect(highlight).toHaveBeenCalledTimes(1);

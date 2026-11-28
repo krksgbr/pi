@@ -2,6 +2,10 @@
 
 The `codemode` tool lets the model write a JavaScript script that calls pi's other tools and runs non-LLM models, such as decision models and image models. Only the script's output reaches the model, so a script can run calls in parallel and filter large results before the model sees them. To turn it on, see [Enable codemode](cli.md#enable-codemode).
 
+The terminal transcript lists nested calls in the order they started. Each call shows its tool name and a short target when available. Running calls show their status; failures and cancellations show their reason and may wrap. A script with no nested calls still has a row of its own.
+
+Click anywhere in the codemode result to expand that script, or use the tool-output toggle (`Ctrl+O` by default) to toggle tool output across the transcript. Expansion shows recorded arguments that add detail under each nested call, then the JavaScript and retained output.
+
 ## Scripts
 
 The tool input is raw JavaScript source, not JSON and not a markdown code fence. It runs as the body of an async function in a QuickJS sandbox, so top-level `await` and `return` work. The sandbox has no Node APIs, file system, network, or timers; scripts reach the outside world only through tools and `models`.

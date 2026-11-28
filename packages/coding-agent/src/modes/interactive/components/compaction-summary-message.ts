@@ -1,14 +1,21 @@
-import { Box, Container, Markdown, type MarkdownTheme, MouseRegion, Spacer, Text } from "@earendil-works/pi-tui";
+import {
+	Box,
+	type Component,
+	Container,
+	Markdown,
+	type MarkdownTheme,
+	MouseRegion,
+	Spacer,
+	Text,
+	TruncatedText,
+} from "@earendil-works/pi-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import type { CompactionSummaryMessage } from "../../../core/messages.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { keyText } from "./keybinding-hints.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
 
-/**
- * Component that renders a compaction message with collapsed/expanded state.
- * Uses same background color as custom messages for visual consistency.
- */
+/** A compact transcript notice that expands into the full Markdown compaction summary. */
 export class CompactionSummaryMessageComponent extends Box {
 	private expanded = false;
 	private message: CompactionSummaryMessage;
@@ -25,7 +32,7 @@ export class CompactionSummaryMessageComponent extends Box {
 		messageId?: string,
 		timestamp?: string,
 	) {
-		super(outputPad, 1, (t) => theme.bg("customMessageBg", t));
+		super(outputPad, 0);
 		this.message = message;
 		this.markdownTheme = markdownTheme;
 		this.markdownTransformers = markdownTransformers;
@@ -50,14 +57,14 @@ export class CompactionSummaryMessageComponent extends Box {
 
 	private updateDisplay(): void {
 		this.clear();
-		const content = new Container();
-
 		const tokenStr = this.message.tokensBefore.toLocaleString();
-		const label = theme.fg("customMessageLabel", `\x1b[1m[compaction]\x1b[22m`);
-		content.addChild(new Text(label, 0, 0));
-		content.addChild(new Spacer(1));
+		let content: Component;
 
 		if (this.expanded) {
+			const summary = new Container();
+			const label = theme.fg("customMessageLabel", theme.bold("[compaction]"));
+			summary.addChild(new Text(label, 0, 0));
+			summary.addChild(new Spacer(1));
 			const header = `**Compacted from ${tokenStr} tokens**\n\n`;
 			const transform = createMarkdownTransform(
 				"summary",
@@ -66,7 +73,7 @@ export class CompactionSummaryMessageComponent extends Box {
 				this.messageId,
 				this.timestamp,
 			);
-			content.addChild(
+			summary.addChild(
 				new Markdown(
 					this.message.summary,
 					0,
@@ -77,24 +84,25 @@ export class CompactionSummaryMessageComponent extends Box {
 					{ transform: (markdown, width) => header + transform(markdown, width) },
 				),
 			);
+			content = summary;
 		} else {
-			content.addChild(
-				new Text(
-					theme.fg("customMessageText", `Compacted from ${tokenStr} tokens (`) +
-						theme.fg("dim", keyText("app.tools.expand")) +
-						theme.fg("customMessageText", " to expand)"),
-					0,
-					0,
-				),
-			);
+			const expandKey = keyText("app.tools.expand");
+			const hint = expandKey ? ` (${expandKey} to expand)` : "";
+			content = new TruncatedText(theme.fg("muted", `Compacted from ${tokenStr} tokens${hint}`));
 		}
 
-		this.addChild(
-			new MouseRegion(content, (event) => {
-				if (event.type !== "click" || event.button !== "left") return undefined;
-				this.setExpanded(!this.expanded);
-				return { handled: true };
-			}),
-		);
+		const region = new MouseRegion(content, (event) => {
+			if (event.type !== "click" || event.button !== "left") return undefined;
+			this.setExpanded(!this.expanded);
+			return { handled: true };
+		});
+		this.setBgFn(this.expanded ? (text) => theme.bg("customMessageBg", text) : undefined);
+		if (this.expanded) {
+			const paddedSummary = new Box(0, 1);
+			paddedSummary.addChild(region);
+			this.addChild(paddedSummary);
+		} else {
+			this.addChild(region);
+		}
 	}
 }
