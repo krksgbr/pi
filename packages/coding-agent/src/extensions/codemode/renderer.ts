@@ -1,11 +1,21 @@
 /**
- * Codemode's interactive transcript shows each recorded nested operation in order. The host
- * expands the result as a unit: the operation rows stay in place, followed by source and output.
+ * Codemode's interactive transcript row: a `Codemode` header that stays for the row's lifetime, then
+ * each recorded nested operation in order as the runtime reports it. The host expands the row as a
+ * unit: operations gain their remaining arguments, timing, and cost, followed by the script and output.
  */
 
-import { Container, Spacer, Text, TruncatedText, truncateToWidth } from "@earendil-works/pi-tui";
+import {
+	type Component,
+	Container,
+	indexedColor,
+	Spacer,
+	Text,
+	TruncatedText,
+	truncateToWidth,
+} from "@earendil-works/pi-tui";
 import type { ToolDefinition } from "../../core/extensions/types.ts";
-import { getTextOutput, replaceTabs, shortenPath, str } from "../../core/tools/render-utils.ts";
+import { formatToolDuration, getTextOutput, replaceTabs, shortenPath, str } from "../../core/tools/render-utils.ts";
+import { type ShimmerState, shimmerLine } from "../../modes/interactive/components/shimmer.ts";
 import { CodeHighlighter, type Theme } from "../../modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
 import { sanitizeBinaryOutput } from "../../utils/shell.ts";
@@ -16,7 +26,18 @@ const UUID = /\b[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b/gi;
 const CREDENTIAL =
 	/(?:(?:password|passwd|secret|token|api[-_ ]?key|authorization|credential)\s*[:=]|--(?:password|token|api[-_]?key|secret)\s|\bbearer\s|:\/\/[^\s/]*:[^\s/]*@|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{8,})/i;
 
-type CodemodeRenderState = { hasResult?: true; scriptHighlighter?: CodeHighlighter };
+/**
+ * The script's state as the header shows it. `active` means a nested call is running and shimmers on
+ * its own row; `running` means the script itself is computing between calls, so the header shimmers.
+ */
+type ScriptStatus = "active" | "running" | "completed" | "failed";
+
+/** Set by `renderResult` and read by the header that `renderCall` returned earlier in the same update. */
+type CodemodeRenderState = ShimmerState & { result?: ScriptStatus; scriptHighlighter?: CodeHighlighter };
+
+/** The header aligns with sibling tool rows; nested operations, script, and output sit under it. */
+const headerPad = (outputPad: number) => outputPad + 2;
+const rowPad = (outputPad: number) => outputPad + 4;
 
 type Args = Record<string, unknown>;
 
@@ -67,13 +88,38 @@ function firstShellSegment(command: string): string {
 	return command;
 }
 
-function operationTarget(call: CodemodeNestedCall): string {
-	const field = (value: unknown) => {
-		const text = typeof value === "string" ? compactLine(value) : "";
-		return CREDENTIAL.test(text) ? "" : text.replace(UUID, "[id]");
-	};
+/** What a nested row names its operation by, and which recorded arguments that subject already shows. */
+interface Subject {
+	text: string;
+	keys: readonly string[];
+}
+
+const NO_SUBJECT: Subject = { text: "", keys: [] };
+
+/** Generic tools are named by the first of these string arguments, as top-level transcript rows are. */
+const SUBJECT_KEYS = ["path", "file_path", "query", "pattern", "name", "scope", "url"];
+
+const PATH_TOOLS = new Set(["read", "write", "edit", "tilth_read", "tilth_write", "tilth_edit"]);
+
+function field(value: unknown): string {
+	const text = typeof value === "string" ? compactLine(value) : "";
+	return CREDENTIAL.test(text) ? "" : text.replace(UUID, "[id]");
+}
+
+function shellSubject(command: unknown, expanded: boolean): string {
+	if (typeof command !== "string") return "";
+	// The expanded view already reveals every recorded argument, including a full command.
+	if (expanded) return compactLine(command);
+	if (CREDENTIAL.test(command) || /(?:^|\s)(?:-u|--user|--header|-H)(?:[=\s]|$)/.test(command)) return "";
+	const text = command.trimStart();
+	const first = firstShellSegment(text);
+	const shown = field(first);
+	return shown && first.length < text.trimEnd().length ? `${shown} …` : shown;
+}
+
+function operationSubject(call: CodemodeNestedCall, expanded: boolean): Subject {
 	if (call.name === "models.classify" || call.name === "models.generateImages") {
-		return /^[\w.-]+\/[\w./:@+-]+$/.test(call.args) ? field(call.args) : "";
+		return /^[\w.-]+\/[\w./:@+-]+$/.test(call.args) ? { text: field(call.args), keys: [] } : NO_SUBJECT;
 	}
 	const args = recordedArgs(call.args);
 	if (call.name.startsWith("terminal_")) {
@@ -87,60 +133,76 @@ function operationTarget(call: CodemodeNestedCall): string {
 						),
 				)
 			: [];
-		return [field(args.name), ...gestures.slice(0, 4)].filter(Boolean).join(" ");
+		return { text: [field(args.name), ...gestures.slice(0, 4)].filter(Boolean).join(" "), keys: ["name"] };
 	}
-	if (call.name === "bash") {
-		const command = args.command;
-		if (
-			typeof command !== "string" ||
-			CREDENTIAL.test(command) ||
-			/(?:^|\s)(?:-u|--user|--header|-H)(?:[=\s]|$)/.test(command)
-		)
-			return "";
-		return field(firstShellSegment(command.trimStart()));
+	if (call.name === "bash") return { text: shellSubject(args.command, expanded), keys: ["command"] };
+	if (PATH_TOOLS.has(call.name)) {
+		return { text: field(shortenPath(args.path ?? args.file_path)), keys: ["path", "file_path"] };
 	}
-	if (["read", "write", "edit", "tilth_read", "tilth_write", "tilth_edit"].includes(call.name)) {
-		return field(shortenPath(args.path ?? args.file_path));
+	if (call.name === "subagent_launch") return { text: field(args.description), keys: ["description"] };
+	if (call.name === "todo") {
+		return { text: [field(args.action), field(args.subject)].filter(Boolean).join(" "), keys: ["action", "subject"] };
 	}
-	if (call.name === "subagent_launch") return field(args.description);
-	if (call.name === "todo") return [field(args.action), field(args.subject)].filter(Boolean).join(" ");
-	return "";
+	for (const key of SUBJECT_KEYS) {
+		const text = field(args[key]);
+		if (text) return { text, keys: [key] };
+	}
+	return NO_SUBJECT;
 }
 
-function formatOperation(
-	call: CodemodeNestedCall,
-	target: string,
-	theme: Theme,
-	expanded: boolean,
-	abortsScript: boolean,
-): string {
-	const title = theme.fg("toolTitle", compactLine(call.name));
-	const detail = target ? ` ${theme.fg("text", target)}` : "";
-	if (call.status === "error" || call.status === "cancelled") {
-		const cancelled = call.status === "cancelled";
-		const status = cancelled ? "cancelled" : abortsScript ? "script failed" : "failed";
-		const reason =
-			diagnosticText(compactLine(call.error ?? ""), expanded) ||
-			(cancelled ? "Stopped before completion" : "No error details were reported");
-		return `${title} ${theme.fg(cancelled ? "muted" : "error", `${status}: ${reason}`)}${detail ? ` ·${detail}` : ""}`;
-	}
-	if (call.status === "running") return `${title} ${theme.fg("warning", "running")}${detail}`;
-	const cost =
-		expanded && call.cost
-			? ` ${theme.fg("dim", `$${call.cost >= 0.01 ? call.cost.toFixed(2) : call.cost.toPrecision(2)}`)}`
-			: "";
-	return `${title}${detail}${cost}`;
+/** Nested calls are often sub-second, where `0.2s` hides the difference between 160ms and 240ms. */
+function formatCallDuration(ms: number): string {
+	return ms < 1000 ? `${Math.round(ms)}ms` : formatToolDuration(ms);
 }
 
-function expandedArgs(args: string, displayedTarget: string): string {
-	const text = sanitizeBinaryOutput(stripAnsi(args)).trim();
-	if (!text || text === displayedTarget) return "";
+function formatCost(cost: number): string {
+	return `$${cost >= 0.01 ? cost.toFixed(2) : cost.toPrecision(2)}`;
+}
+
+/** The terminal palette's magenta, so the prompt follows the user's own terminal colors. */
+const SHELL_PROMPT = indexedColor(5);
+
+/** A shell command reads as a prompt line, `$ jj st`; other operations lead with their tool name. */
+function isShell(call: CodemodeNestedCall): boolean {
+	return call.name === "bash";
+}
+
+/** The operation's own line: its title, then its subject and, when expanded, timing and cost. */
+function formatOperation(call: CodemodeNestedCall, subject: string, theme: Theme, expanded: boolean): string {
+	const title = isShell(call) ? theme.style("$", { fg: SHELL_PROMPT }) : theme.fg("toolTitle", compactLine(call.name));
+	const detail = subject ? ` ${theme.fg("text", subject)}` : "";
+	if (!expanded || call.status !== "ok") return `${title}${detail}`;
+	const facts = [
+		call.durationMs !== undefined ? formatCallDuration(call.durationMs) : "",
+		call.cost ? formatCost(call.cost) : "",
+	].filter(Boolean);
+	return `${title}${detail}${facts.length ? `  ${theme.fg("dim", facts.join(" · "))}` : ""}`;
+}
+
+/** A failed or cancelled operation explains itself on its own line, so its subject stays next to its name. */
+function formatFailure(call: CodemodeNestedCall, theme: Theme, expanded: boolean, abortsScript: boolean): string {
+	const cancelled = call.status === "cancelled";
+	const status = cancelled ? "cancelled" : abortsScript ? "script failed" : "failed";
+	const reason =
+		diagnosticText(compactLine(call.error ?? ""), expanded) ||
+		(cancelled ? "Stopped before completion" : "No error details were reported");
+	return theme.fg(cancelled ? "muted" : "error", `${status}: ${reason}`);
+}
+
+function argumentValue(value: unknown): string {
+	return typeof value === "string" ? compactLine(value) : (JSON.stringify(value) ?? String(value));
+}
+
+/** Recorded arguments the subject does not already show, one `key: value` per line. */
+function expandedArgs(call: CodemodeNestedCall, subject: Subject): string {
+	const text = sanitizeBinaryOutput(stripAnsi(call.args)).trim();
+	if (!text || text === subject.text) return "";
 	const parsed = readArgs(text);
-	if (parsed) {
-		const values = Object.values(parsed);
-		if (values.length === 0 || (values.length === 1 && values[0] === displayedTarget)) return "";
-	}
-	return text;
+	if (!parsed) return text;
+	return Object.entries(parsed)
+		.filter(([key]) => !subject.keys.includes(key))
+		.map(([key, value]) => `${key}: ${argumentValue(value)}`)
+		.join("\n");
 }
 
 /** Saved calls can predate structured diagnostics; the runtime's script error follows its output. */
@@ -161,34 +223,57 @@ function scriptText(code: string | null, state: CodemodeRenderState, pad: number
 	return new Text(highlighted, pad, 0);
 }
 
+/** A muted label above an expanded section, so the script and its output stay distinguishable. */
+function section(label: string, body: Text, theme: Theme, pad: number): Component[] {
+	return [new Spacer(1), new TruncatedText(`${" ".repeat(pad)}${theme.fg("muted", label)}`), body];
+}
+
 export const codemodeRenderers: Pick<
 	ToolDefinition<typeof codemodeSchema, CodemodeToolDetails | undefined, CodemodeRenderState>,
 	"renderShell" | "renderCall" | "renderResult"
 > = {
 	renderShell: "self",
 	renderCall(args, theme, context) {
-		if (!context.isPartial || context.state.hasResult) return new Container();
-		const component = new Container();
-		const pad = Math.max(2, context.outputPad);
-		component.addChild(new TruncatedText(`${" ".repeat(pad)}${theme.fg("muted", "Codemode")}`));
-		const script = context.expanded ? scriptText(str(args?.code), context.state, pad) : undefined;
-		if (script) component.addChild(script);
-		// The host asks for the call slot first, so the first result can take its place in the same frame.
+		const indent = " ".repeat(headerPad(context.outputPad));
+		const script =
+			context.expanded && !context.state.result
+				? scriptText(str(args?.code), context.state, rowPad(context.outputPad))
+				: undefined;
+		// The host asks for the call slot before the result slot, so read the header status at render time.
 		return {
-			render: (width) => (context.state.hasResult ? [] : component.render(width)),
-			invalidate: () => component.invalidate(),
+			render: (width) => {
+				const status = context.state.result;
+				if (status === "running") {
+					return shimmerLine(indent, "Codemode", theme, context.state, context.invalidate).render(width);
+				}
+				const label = theme.fg("muted", "Codemode");
+				const suffix = status === "failed" ? ` ${theme.fg("error", "failed")}` : "";
+				const timing =
+					context.expanded && status && context.durationMs !== undefined
+						? `  ${theme.fg("dim", formatToolDuration(context.durationMs))}`
+						: "";
+				const header = new TruncatedText(`${indent}${label}${suffix}${timing}`).render(width);
+				return script && !context.state.result ? [...header, ...script.render(width)] : header;
+			},
+			invalidate: () => script?.invalidate(),
 		};
 	},
 	renderResult(result, { expanded, isPartial }, theme, context) {
-		context.state.hasResult = true;
 		const component = (context.lastComponent as Container | undefined) ?? new Container();
 		component.clear();
-		const pad = Math.max(2, context.outputPad);
-		const indent = " ".repeat(pad);
+		const pad = rowPad(context.outputPad);
 		const calls = result.details?.calls ?? [];
 		const [first, ...rest] = result.content;
 		const header = first?.type === "text" ? SCRIPT_HEADER.exec(first.text) : null;
 		const scriptFailed = !isPartial && (context.isError || header?.[1] === "failed");
+		// The header names the script's own state; a running nested call already says it is running.
+		context.state.result = isPartial
+			? calls.some((call) => call.status === "running")
+				? "active"
+				: "running"
+			: scriptFailed
+				? "failed"
+				: "completed";
 		const output =
 			!isPartial && (expanded || (scriptFailed && !result.details?.scriptError))
 				? getTextOutput({ content: header ? rest : result.content }, context.showImages).trim()
@@ -204,24 +289,24 @@ export const codemodeRenderers: Pick<
 						compactLine(call.error).replace(/^Error: /, "") === scriptMessage,
 				)
 			: undefined;
-		const operationPad = context.outputPad + 2;
-		const operationIndent = " ".repeat(operationPad);
+		const indent = " ".repeat(pad);
 		for (const call of calls) {
-			const target = truncateToWidth(operationTarget(call), 72);
-			const line = formatOperation(call, target, theme, expanded, call === propagated);
-			component.addChild(
-				expanded || call.status === "error" || call.status === "cancelled"
-					? new Text(line, operationPad, 0)
-					: new TruncatedText(`${operationIndent}${line}`),
-			);
-			const args = expanded ? expandedArgs(call.args, target) : "";
-			if (args) component.addChild(new Text(theme.fg("dim", args), operationPad + 2, 0));
-		}
-		const showScriptStatus = isPartial && !calls.some((call) => call.status === "running");
-		if (showScriptStatus || (calls.length === 0 && !scriptFailed)) {
-			const label = theme.fg("muted", "Codemode");
-			const status = showScriptStatus ? ` ${theme.fg("warning", "running")}` : "";
-			component.addChild(new TruncatedText(`${indent}${label}${status}`));
+			const subject = operationSubject(call, expanded);
+			const shown = truncateToWidth(subject.text, expanded ? 400 : 72);
+			if (call.status === "running") {
+				// A running operation shimmers in place of a status word; a shell prompt keeps its color.
+				const prompt = isShell(call) ? `${theme.style("$", { fg: SHELL_PROMPT })} ` : "";
+				const text = isShell(call) ? shown : [compactLine(call.name), shown].filter(Boolean).join(" ");
+				component.addChild(shimmerLine(`${indent}${prompt}`, text, theme, context.state, context.invalidate));
+			} else {
+				const line = formatOperation(call, shown, theme, expanded);
+				component.addChild(expanded ? new Text(line, pad, 0) : new TruncatedText(`${indent}${line}`));
+			}
+			if (call.status === "error" || call.status === "cancelled") {
+				component.addChild(new Text(formatFailure(call, theme, expanded, call === propagated), pad + 2, 0));
+			}
+			const args = expanded ? expandedArgs(call, subject) : "";
+			if (args) component.addChild(new Text(theme.fg("dim", args), pad + 2, 0));
 		}
 		if (
 			scriptFailed &&
@@ -238,17 +323,13 @@ export const codemodeRenderers: Pick<
 		if (!expanded) return component;
 
 		const script = scriptText(str(context.args?.code), context.state, pad);
-		if (script) {
-			component.addChild(new Spacer(1));
-			component.addChild(script);
-		}
+		if (script) for (const child of section("Script", script, theme, pad)) component.addChild(child);
 		if (output) {
 			const styled = replaceTabs(output)
 				.split("\n")
 				.map((line) => theme.fg(scriptFailed ? "error" : "toolOutput", line))
 				.join("\n");
-			component.addChild(new Spacer(1));
-			component.addChild(new Text(styled, pad, 0));
+			for (const child of section("Output", new Text(styled, pad, 0), theme, pad)) component.addChild(child);
 		}
 		return component;
 	},

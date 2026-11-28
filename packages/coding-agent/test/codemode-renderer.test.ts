@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from "node:util";
-import type { TUI } from "@earendil-works/pi-tui";
+import { indexedColor, type TUI } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
 	type CodemodeNestedCall,
@@ -7,7 +7,7 @@ import {
 	createCodemodeToolDefinition,
 } from "../src/extensions/codemode/tool.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
-import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 
 function codemodeRow(code = "return 1;") {
 	const tui = { requestRender: () => {} } as unknown as TUI;
@@ -20,6 +20,22 @@ function render(row: ToolExecutionComponent, width = 120): string {
 		.map((line) => line.trimEnd())
 		.filter(Boolean)
 		.join("\n");
+}
+
+/** Visible text in reading order, for assertions about content that may wrap across lines. */
+function flat(row: ToolExecutionComponent, width = 120): string {
+	return render(row, width)
+		.split("\n")
+		.map((line) => line.trim())
+		.join(" ");
+}
+
+/** Lines whose text is painted cell by cell, as the running shimmer paints it. */
+function shimmering(row: ToolExecutionComponent, width = 120): string[] {
+	return row
+		.render(width)
+		.filter((line) => /(?:\x1b\[[\d;]*m[^\x1b\s]\x1b\[39m){3}/.test(line))
+		.map((line) => stripVTControlCharacters(line).trim());
 }
 
 function calls(...names: string[]): CodemodeNestedCall[] {
@@ -47,13 +63,21 @@ describe("codemode renderer", () => {
 			details: { calls: recorded },
 			isError: false,
 		});
-		const rows = Array.from({ length: 18 }, (_, index) => `   terminal_wait fixture-${index}`).concat(
-			"   todo update",
-		);
+		const rows = [
+			"   Codemode",
+			...Array.from({ length: 18 }, (_, index) => `     terminal_wait fixture-${index}`),
+			"     todo update",
+		];
 		expect(render(row).split("\n")).toEqual(rows);
-		expect(render(row, 16).split("\n")).toHaveLength(19);
+		expect(render(row, 16).split("\n")).toHaveLength(20);
 		row.setExpanded(true);
-		expect(render(row).split("\n")).toEqual([...rows, '  text("from the script");', "  Terminal output"]);
+		expect(render(row).split("\n")).toEqual([
+			...rows,
+			"     Script",
+			'     text("from the script");',
+			"     Output",
+			"     Terminal output",
+		]);
 		expect(render(row, 24)).toContain("fixture-17");
 		row.setExpanded(false);
 		expect(render(row).split("\n")).toEqual(rows);
@@ -74,16 +98,16 @@ describe("codemode renderer", () => {
 			},
 			isError: false,
 		});
-		expect(render(row)).toBe("   plugin_operation\n   read README.md\n   other");
+		expect(render(row)).toBe("   Codemode\n     plugin_operation\n     read README.md\n     other");
 		row.setExpanded(true);
 		const lines = render(row, 48).split("\n");
-		expect(lines[0]).toBe("   plugin_operation");
-		const nextCall = lines.indexOf("   read README.md");
-		const argumentRows = lines.slice(1, nextCall);
+		expect(lines[1]).toBe("     plugin_operation");
+		const nextCall = lines.indexOf("     read README.md");
+		const argumentRows = lines.slice(2, nextCall);
 		expect(argumentRows.length).toBeGreaterThan(1);
-		expect(argumentRows.every((line) => line.startsWith("     "))).toBe(true);
+		expect(argumentRows.every((line) => line.startsWith("       "))).toBe(true);
 		expect(argumentRows.join("").replace(/\s/g, "")).toBe(args.replace(/\s/g, ""));
-		expect(lines.slice(nextCall + 1)).toEqual(["   other", "  return 1;"]);
+		expect(lines.slice(nextCall + 1)).toEqual(["     other", "     Script", "     return 1;"]);
 	});
 	it("shows only selected human-readable subjects, even from clipped argument records", () => {
 		const row = codemodeRow();
@@ -117,18 +141,21 @@ describe("codemode renderer", () => {
 			},
 			isError: false,
 		});
-		expect(render(row).split("\n")).toEqual([
-			"   bash rg -n 'foo|bar' src",
-			'   bash rg -n "needle" ./src…',
-			"   bash",
-			"   write src/main.ts",
-			"   terminal_type check",
-			"   terminal_press check enter ctrl+c",
-			"   subagent_launch Review build logs",
-			"   subagent_launch",
-			"   todo update",
-			"   other",
+		expect(render(row).split("\n").slice(1)).toEqual([
+			"     $ rg -n 'foo|bar' src …",
+			'     $ rg -n "needle" ./src…',
+			"     $",
+			"     write src/main.ts",
+			"     terminal_type check",
+			"     terminal_press check enter ctrl+c",
+			"     subagent_launch Review build logs",
+			"     subagent_launch",
+			"     todo update",
+			"     other not-an-approved-tool",
 		]);
+		expect(render(row)).not.toContain("do-not-show");
+		row.setExpanded(true);
+		expect(render(row)).toContain("     $ rg -n 'foo|bar' src | tail -6; echo secondary");
 	});
 
 	it("keeps actionable parts of nested failures visible at narrow widths in both views", () => {
@@ -152,11 +179,7 @@ describe("codemode renderer", () => {
 		expect(render(row)).not.toContain("Recovered");
 		for (const expanded of [false, true]) {
 			row.setExpanded(expanded);
-			const visible = render(row, 50)
-				.split("\n")
-				.map((line) => line.trim())
-				.join(" ");
-			expect(visible).toMatch(
+			expect(flat(row, 50)).toMatch(
 				/read failed: .*must be a positive line number.*terminal_wait demo.*edit cancelled: Stopped before completion/,
 			);
 		}
@@ -175,7 +198,8 @@ describe("codemode renderer", () => {
 			},
 			isError: true,
 		});
-		const summary = render(row);
+		const summary = flat(row);
+		expect(summary).toMatch(/^Codemode failed /);
 		if (separate) {
 			expect(summary).toContain("read failed: cannot open config.toml");
 			expect(summary).toContain(`Script failed: ${scriptError}`);
@@ -192,11 +216,12 @@ describe("codemode renderer", () => {
 		const pending = createCodemodeTool().execute("call", { code }, undefined, (progress) => {
 			row.updateResult({ ...progress, isError: false }, true);
 		});
-		const running = render(row);
+		const running = shimmering(row);
 		const result = await pending;
 		row.updateResult({ ...result, isError: result.isError ?? false });
-		expect(running).toBe("  Codemode running");
-		expect(render(row)).toBe("  Codemode");
+		expect(running).toEqual(["Codemode"]);
+		expect(render(row)).toBe("   Codemode");
+		expect(shimmering(row)).toEqual([]);
 	});
 
 	it("shows the script diagnostic rather than unrelated partial output", () => {
@@ -254,34 +279,45 @@ describe("codemode renderer", () => {
 			isError: false,
 		});
 		row.setExpanded(true);
-		expect(render(row)).toContain("models.classify scorer/judge $0.000013");
-		expect(render(row)).toContain("models.classify $0.02");
+		expect(render(row)).toContain("models.classify scorer/judge  5ms · $0.000013");
+		expect(render(row)).toContain("models.classify  $0.02");
 	});
 
 	it("keeps saved call source accessible when no result was recorded", () => {
 		const row = codemodeRow("return 1;");
-		expect(render(row)).toBe("  Codemode");
+		expect(render(row)).toBe("   Codemode");
 		row.setExpanded(true);
-		expect(render(row)).toBe("  Codemode\n  return 1;");
-		row.updateResult({ content: [completed], isError: false });
-		expect(render(row)).toBe("  Codemode\n  return 1;");
+		expect(render(row)).toBe("   Codemode\n     return 1;");
+		row.updateResult({ content: [completed], isError: false, durationMs: 2_700 });
+		expect(render(row)).toBe("   Codemode  2.7s\n     Script\n     return 1;");
 	});
 
-	it("marks only the operation still running, with no aggregate timer", () => {
+	it("keeps the header while shimmering only what is still running, with no aggregate timer", () => {
 		const row = codemodeRow();
 		row.setArgsComplete();
 		row.markExecutionStarted();
-		expect(render(row)).toBe("  Codemode");
+		expect(render(row)).toBe("   Codemode");
 		const [read, bash] = calls("read", "bash");
+		const command = { ...bash, args: '{"command":"pnpm test"}' };
 		row.updateResult(
-			{ content: [], details: { calls: [read, { ...bash, status: "running" }] }, isError: false },
+			{ content: [], details: { calls: [read, { ...command, status: "running" }] }, isError: false },
 			true,
 		);
-		expect(render(row)).toBe("   read\n   bash running");
+		expect(render(row)).toBe("   Codemode\n     read\n     $ pnpm test");
+		expect(shimmering(row)).toEqual(["$ pnpm test"]);
+		// The prompt keeps its own color while the command shimmers.
+		expect(row.render(120).join("\n")).toContain(theme.style("$", { fg: indexedColor(5) }));
 
-		row.updateResult({ content: [], details: { calls: [read, bash] }, isError: false }, true);
-		expect(render(row)).toBe("   read\n   bash\n  Codemode running");
-		row.updateResult({ content: [completed], details: { calls: [read, bash] }, isError: false, durationMs: 5_100 });
-		expect(render(row)).toBe("   read\n   bash");
+		row.updateResult({ content: [], details: { calls: [read, command] }, isError: false }, true);
+		expect(render(row)).toBe("   Codemode\n     read\n     $ pnpm test");
+		expect(shimmering(row)).toEqual(["Codemode"]);
+		row.updateResult({
+			content: [completed],
+			details: { calls: [read, command] },
+			isError: false,
+			durationMs: 5_100,
+		});
+		expect(render(row)).toBe("   Codemode\n     read\n     $ pnpm test");
+		expect(shimmering(row)).toEqual([]);
 	});
 });

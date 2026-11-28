@@ -77,6 +77,7 @@ export function createToolHtmlRenderer(deps: ToolHtmlRendererDeps): ToolHtmlRend
 		expanded: boolean,
 		isPartial: boolean,
 		isError: boolean,
+		executionStarted: boolean,
 	): ToolRenderContext => {
 		return {
 			args: renderedArgs.get(toolCallId),
@@ -85,7 +86,7 @@ export function createToolHtmlRenderer(deps: ToolHtmlRendererDeps): ToolHtmlRend
 			lastComponent,
 			state: getState(toolCallId),
 			cwd,
-			executionStarted: true,
+			executionStarted,
 			argsComplete: true,
 			isPartial,
 			expanded,
@@ -110,7 +111,9 @@ export function createToolHtmlRenderer(deps: ToolHtmlRendererDeps): ToolHtmlRend
 				const component = toolDef.renderCall(
 					args,
 					theme,
-					createRenderContext(toolCallId, renderedCallComponents.get(toolCallId), false, true, false),
+					// Call headers render with `isPartial` so renderers keep their argument view, but nothing runs
+					// during export: a started execution would draw live state, such as a timer or shimmer.
+					createRenderContext(toolCallId, renderedCallComponents.get(toolCallId), false, true, false, false),
 				);
 				renderedCallComponents.set(toolCallId, component);
 				const lines = component.render(width);
@@ -147,7 +150,7 @@ export function createToolHtmlRenderer(deps: ToolHtmlRendererDeps): ToolHtmlRend
 					agentToolResult,
 					{ expanded: false, isPartial: false },
 					theme,
-					createRenderContext(toolCallId, renderedResultComponents.get(toolCallId), false, false, isError),
+					createRenderContext(toolCallId, renderedResultComponents.get(toolCallId), false, false, isError, true),
 				);
 				renderedResultComponents.set(toolCallId, collapsedComponent);
 				const collapsed = ansiLinesToHtml(trimRenderedResultLines(collapsedComponent.render(width)));
@@ -157,7 +160,7 @@ export function createToolHtmlRenderer(deps: ToolHtmlRendererDeps): ToolHtmlRend
 					agentToolResult,
 					{ expanded: true, isPartial: false },
 					theme,
-					createRenderContext(toolCallId, renderedResultComponents.get(toolCallId), true, false, isError),
+					createRenderContext(toolCallId, renderedResultComponents.get(toolCallId), true, false, isError, true),
 				);
 				renderedResultComponents.set(toolCallId, expandedComponent);
 				const expanded = ansiLinesToHtml(trimRenderedResultLines(expandedComponent.render(width)));
