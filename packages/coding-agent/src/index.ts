@@ -128,6 +128,7 @@ export type {
 	ExtensionWidgetOptions,
 	FindToolCallEvent,
 	GrepToolCallEvent,
+	InitialPromptErrorEvent,
 	InlineExtension,
 	InputEvent,
 	InputEventResult,

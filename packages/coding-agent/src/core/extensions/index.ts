@@ -111,6 +111,7 @@ export type {
 	GetThinkingLevelHandler,
 	GrepToolCallEvent,
 	GrepToolResultEvent,
+	InitialPromptErrorEvent,
 	InlineExtension,
 	// Events - Input
 	InputEvent,

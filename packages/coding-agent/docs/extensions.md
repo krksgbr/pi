@@ -612,6 +612,10 @@ pi.on("session_shutdown", async (event, ctx) => {
 
 ### Agent Events
 
+#### initial_prompt_error
+
+The interactive CLI emits this notification after displaying a failure from submitting its initial command-line prompt. `event.errorMessage` carries the diagnostic with exact occurrences of the prompt text redacted. Pi stays open, so a launcher can report the failure instead of waiting for `agent_start`. This event does not cover later editor submissions or provider errors reported during a turn.
+
 #### before_agent_start
 
 Fired before a run starts, after input handling and expansion. Can inject a message and/or modify the system prompt.

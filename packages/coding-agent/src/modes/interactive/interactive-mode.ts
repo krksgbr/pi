@@ -1440,6 +1440,10 @@ export class InteractiveMode {
 			} catch (error: unknown) {
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 				this.showError(errorMessage);
+				await this.session.extensionRunner.emit({
+					type: "initial_prompt_error",
+					errorMessage: errorMessage.replaceAll(initialMessage, "[redacted]"),
+				});
 			}
 		}
 

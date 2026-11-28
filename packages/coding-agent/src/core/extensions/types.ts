@@ -1025,6 +1025,12 @@ export interface BeforeAgentStartCustomEvent extends BeforeAgentStartEventBase {
 /** Fired before a run starts from a user message or an idle custom message with `triggerTurn`. */
 export type BeforeAgentStartEvent = BeforeAgentStartUserEvent | BeforeAgentStartCustomEvent;
 
+/** The interactive CLI's initial command-line prompt failed; Pi remains open for recovery. */
+export interface InitialPromptErrorEvent {
+	type: "initial_prompt_error";
+	errorMessage: string;
+}
+
 /** Fired when an agent loop starts */
 export interface AgentStartEvent {
 	type: "agent_start";
@@ -1493,6 +1499,7 @@ export type ExtensionEvent =
 	| BeforeProviderHeadersEvent
 	| AfterProviderResponseEvent
 	| ProviderStreamEvent
+	| InitialPromptErrorEvent
 	| BeforeAgentStartEvent
 	| AgentStartEvent
 	| AgentEndEvent
@@ -1741,6 +1748,7 @@ export interface ExtensionAPI {
 	on(event: "before_provider_headers", handler: ExtensionHandler<BeforeProviderHeadersEvent>): () => void;
 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): () => void;
 	on(event: "provider_stream_event", handler: ExtensionHandler<ProviderStreamEvent>): () => void;
+	on(event: "initial_prompt_error", handler: ExtensionHandler<InitialPromptErrorEvent>): () => void;
 	on(
 		event: "before_agent_start",
 		handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>,
