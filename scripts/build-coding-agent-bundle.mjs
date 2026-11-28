@@ -17,6 +17,8 @@ const banner = {
 };
 const allowedExternalPackages = new Set([
 	"@silvia-odwyer/photon-node",
+	// Native binary; the extension loader requires it lazily to bundle extensions.
+	"esbuild",
 	"jiti",
 	// Optional native accelerators. Their callers fall back to JavaScript when absent.
 	"bufferutil",
@@ -81,7 +83,7 @@ function commonBuildOptions() {
 		banner,
 		bundle: true,
 		define: { PI_BUNDLED_NODE: "true" },
-		external: ["@silvia-odwyer/photon-node"],
+		external: ["@silvia-odwyer/photon-node", "esbuild"],
 		format: "esm",
 		legalComments: "none",
 		logLevel: "warning",

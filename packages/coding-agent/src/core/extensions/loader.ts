@@ -1,6 +1,15 @@
 /**
- * Extension loader - loads TypeScript extension modules using jiti.
+ * Extension loader: imports extension modules, runs their factories, and collects what they
+ * register.
  *
+ * Two import paths, chosen per load by {@link extensionLoaderKind}:
+ * - Bundled Node distribution (default): {@link prepareBundledEntries} asks
+ *   `extension-bundle.ts` for one cached esbuild bundle of all entries, then each bundled entry is
+ *   imported natively through `native-loader.ts`. Imports of Pi's host packages (the keys of
+ *   `VIRTUAL_MODULES`) are left unresolved by esbuild and satisfied by those hooks with Pi's
+ *   already-loaded modules.
+ * - jiti: Bun binaries and source/unbundled runtimes, `PI_EXTENSION_LOADER=jiti`, and the fallback
+ *   when the bundle cannot be prepared. Each extension gets a fresh, non-caching jiti instance.
  */
 
 import * as fs from "node:fs";
@@ -11,7 +20,7 @@ import type { Provider } from "@earendil-works/pi-ai";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
 import type { KeyId } from "@earendil-works/pi-tui";
 import type { createJiti } from "jiti";
-import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode } from "../../config.ts";
+import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode, VERSION } from "../../config.ts";
 import { canonicalizePath, pathsEqual, resolvePath } from "../../utils/paths.ts";
 import { createEventBus, type EventBus } from "../event-bus.ts";
 import type { ExecOptions } from "../exec.ts";
@@ -26,6 +35,7 @@ import {
 } from "../source-info.ts";
 import { time } from "../timings.ts";
 import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
+import type { JitiForParent } from "./native-loader.ts";
 import type {
 	EntryRenderer,
 	Extension,
@@ -650,12 +660,46 @@ function isCurrentCacheToken(cacheToken: ExtensionCacheToken | undefined): cache
 	);
 }
 
-async function loadExtensionModule(extensionPath: string, cacheToken?: ExtensionCacheToken) {
+/**
+ * Return one extension's factory: reused from Pi's factory cache for the current cwd and
+ * generation, otherwise imported. The caller still invokes the factory to initialize the
+ * extension. `importPath` is the bundled entry from {@link prepareBundledEntries}; without it the
+ * source entry is imported with jiti.
+ */
+async function loadExtensionModule(extensionPath: string, cacheToken?: ExtensionCacheToken, importPath?: string) {
 	if (isCurrentCacheToken(cacheToken)) {
 		const cachedFactory = extensionCache.get(extensionPath);
 		if (cachedFactory) {
 			return cachedFactory;
 		}
+	}
+
+	const module = await importExtensionModule(extensionPath, importPath);
+	const factory = module as ExtensionFactory;
+	if (typeof factory !== "function") {
+		return undefined;
+	}
+	if (isCurrentCacheToken(cacheToken)) {
+		extensionCache.set(extensionPath, factory);
+	}
+	return factory;
+}
+
+/**
+ * jiti instances for loads that bundled code performs at runtime (see `RuntimeLoader` in
+ * `extension-bundle.ts`), configured like the jiti extension loader so they resolve and
+ * transform as they did before bundling.
+ */
+async function getJitiForParent(): Promise<JitiForParent> {
+	const [createJitiImpl, virtualModules] = await Promise.all([getCreateJiti(), getVirtualModules()]);
+	return (parent) => createJitiImpl(parent, { moduleCache: false, virtualModules, tryNative: false });
+}
+
+async function importExtensionModule(extensionPath: string, importPath: string | undefined): Promise<unknown> {
+	if (importPath !== undefined) {
+		const { installNativeExtensionLoader } = await import("./native-loader.ts");
+		const importExtension = installNativeExtensionLoader(await getVirtualModules(), await getJitiForParent());
+		return importExtension(importPath);
 	}
 
 	const createJitiImpl = await getCreateJiti();
@@ -671,16 +715,7 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 		moduleCache: false,
 		...resolutionOptions,
 	});
-
-	const module = await jiti.import(canonicalizePath(extensionPath), { default: true });
-	const factory = module as ExtensionFactory;
-	if (typeof factory !== "function") {
-		return undefined;
-	}
-	if (isCurrentCacheToken(cacheToken)) {
-		extensionCache.set(extensionPath, factory);
-	}
-	return factory;
+	return jiti.import(canonicalizePath(extensionPath), { default: true });
 }
 
 /**
@@ -731,11 +766,16 @@ async function loadExtension(
 	eventBus: EventBus,
 	runtime: ExtensionRuntime,
 	cacheToken?: ExtensionCacheToken,
+	bundledEntries?: Map<string, string>,
 ): Promise<{ extension: Extension | null; error: string | null }> {
 	const resolvedPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
 
 	try {
-		const factory = await loadExtensionModule(resolvedPath, cacheToken);
+		const factory = await loadExtensionModule(
+			resolvedPath,
+			cacheToken,
+			bundledEntries?.get(canonicalizePath(resolvedPath)),
+		);
 		time(`${extensionPath} module import`, "extensions");
 		if (!factory) {
 			return { extension: null, error: `Extension does not export a valid factory function: ${extensionPath}` };
@@ -765,6 +805,57 @@ export async function loadExtensionFromFactory(
 }
 
 /**
+ * `bundle` is the bundled Node default; everything else uses jiti. `PI_EXTENSION_LOADER=jiti`
+ * forces jiti on bundled Node, to diagnose a suspected bundling difference.
+ */
+function extensionLoaderKind(): "bundle" | "jiti" {
+	return isBundledNode && process.env.PI_EXTENSION_LOADER !== "jiti" ? "bundle" : "jiti";
+}
+
+/** Whether this process has imported a bundle; later loads (`/reload`) rebuild for fresh URLs. */
+let bundleImported = false;
+
+/**
+ * Prepare bundled entries when the bundle loader is active. Returns source entry → bundled file,
+ * or undefined to import every entry with jiti. Nothing is prepared when there are no entries,
+ * jiti is selected, or every factory is already cached for this cwd and generation. Once this
+ * process has imported a bundle, later preparation (such as `/reload`) forces a rebuild so Node
+ * sees fresh module URLs. A bundle that cannot be prepared (build error, indirect `require`,
+ * missing esbuild, cache I/O) becomes a warning and a jiti load. Errors thrown while importing
+ * or initializing a bundled extension are reported per extension, like jiti load errors.
+ */
+async function prepareBundledEntries(
+	paths: string[],
+	cwd: string,
+	cacheToken: ExtensionCacheToken | undefined,
+	warnings: Array<{ path: string; warning: string }>,
+): Promise<Map<string, string> | undefined> {
+	if (paths.length === 0 || extensionLoaderKind() !== "bundle") return undefined;
+	const resolved = paths.map((p) => resolvePath(p, cwd, { normalizeUnicodeSpaces: true }));
+	if (isCurrentCacheToken(cacheToken) && resolved.every((entry) => extensionCache.has(entry))) return undefined;
+	const [{ prepareExtensionBundle }, { registerBundleDir }] = await Promise.all([
+		import("./extension-bundle.ts"),
+		import("./native-loader.ts"),
+	]);
+	const result = await prepareExtensionBundle({
+		entries: resolved.map((entry) => canonicalizePath(entry)),
+		hostSpecifiers: Object.keys(await getVirtualModules()),
+		cacheRoot: process.env.PI_EXTENSION_BUNDLE_DIR || path.join(getAgentDir(), "cache", "extension-bundles"),
+		piVersion: VERSION,
+		forceRebuild: bundleImported,
+	});
+	if (result.kind === "unavailable") {
+		time("extension bundle unavailable", "extensions");
+		warnings.push({ path: "<extension bundle>", warning: `Loading extensions with jiti: ${result.reason}` });
+		return undefined;
+	}
+	time(`extension bundle ${result.rebuilt ? "rebuilt" : "cached"}`, "extensions");
+	registerBundleDir(result.buildDir);
+	bundleImported = true;
+	return result.entries;
+}
+
+/**
  * Load extensions from paths.
  */
 async function loadExtensionsInternal(
@@ -781,6 +872,7 @@ async function loadExtensionsInternal(
 	const resolvedCwd = cacheToken?.cwd ?? resolvePath(cwd);
 	const resolvedEventBus = eventBus ?? createEventBus();
 	const resolvedRuntime = runtime ?? createExtensionRuntime();
+	const bundledEntries = await prepareBundledEntries(paths, resolvedCwd, cacheToken, warnings);
 
 	for (const extPath of paths) {
 		const { extension, error } = await loadExtension(
@@ -789,6 +881,7 @@ async function loadExtensionsInternal(
 			resolvedEventBus,
 			resolvedRuntime,
 			cacheToken,
+			bundledEntries,
 		);
 
 		if (error) {

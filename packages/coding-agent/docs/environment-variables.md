@@ -84,6 +84,8 @@ These variables are read by Pi itself:
 | `PI_OFFLINE` | Disable automatic startup network requests to `pi.dev`, including both latest-version checks and model catalog refreshes |
 | `PI_SKIP_VERSION_CHECK` | Disable the `pi.dev` latest-version check on interactive start (does not stop model catalog refreshes) |
 | `PI_SELF_UPDATE_COMMAND` | Command `pi update` runs to update Pi itself, split on whitespace, with `{packageName}`, `{version}`, and `{installSpec}` placeholders. Takes precedence over the `selfUpdateCommand` setting. See [Custom update command](cli.md#custom-update-command) |
+| `PI_EXTENSION_LOADER` | Set to `jiti` to make the npm-installed Pi load extensions with jiti instead of the cached extension bundle, to diagnose a suspected bundling problem; see [Extensions](extensions.md) |
+| `PI_EXTENSION_BUNDLE_DIR` | Directory for the extension bundle cache; default is `cache/extension-bundles` in the config directory. Superseded builds are pruned automatically. Caches for other extension sets or Pi versions can be deleted by hand, but only after stopping every Pi process that uses the directory |
 | `PI_CODEMODE_MAX_WORKERS` | Maximum codemode workers alive at once across all sessions in the process; default `2`. Each worker's script may use up to 256 MB. Raise it when one process runs several sessions, such as in-process subagents. Further scripts wait for a free worker. See [Codemode](codemode.md) |
 | `PI_CACHE_RETENTION` | Set to `long` for extended provider prompt caching where supported |
 | `PI_SHARE_VIEWER_URL` | Override the base URL used by `/share` |

@@ -16,6 +16,10 @@ const internalPackageNames = new Set(["@earendil-works/chord"]);
 const installPackageName = "@earendil-works/pi-coding-agent-install";
 const allowedInstallScriptPackages = new Map([
 	["protobufjs@7.6.6", "postinstall only warns about protobufjs version scheme mismatches"],
+	[
+		"esbuild@0.28.2",
+		"postinstall only verifies the platform binary; without it esbuild resolves its @esbuild/<platform> optional package",
+	],
 ]);
 
 const args = new Set(process.argv.slice(2));
