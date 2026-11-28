@@ -34,6 +34,9 @@ export class ToolExecutionComponent extends Container {
 	private contentTextRegion: MouseRegion;
 	private selfRenderContainer: Container;
 	private selfRenderHeight = 0;
+	/** Rows above a self-framed row's content: its blank leading line, unless {@link setStacked} removed it. */
+	private selfRenderGap = 1;
+	private stacked = false;
 	private callRendererComponent?: Component;
 	private resultRendererComponent?: Component;
 	private rendererState: any = {};
@@ -109,6 +112,19 @@ export class ToolExecutionComponent extends Container {
 
 	private getResultRenderer(): ToolDefinition<any, any>["renderResult"] | undefined {
 		return this.toolDefinition?.renderResult;
+	}
+
+	/** Whether this row frames itself instead of sitting in Pi's colored box. */
+	isSelfFramed(): boolean {
+		return this.hasRendererDefinition() && this.getRenderShell() === "self";
+	}
+
+	/**
+	 * Drop the blank line a self-framed row opens with, so it sits directly under the row above. Set by the chat log
+	 * right before each draw (`ChatLog`).
+	 */
+	setStacked(stacked: boolean): void {
+		this.stacked = stacked;
 	}
 
 	private hasRendererDefinition(): boolean {
@@ -239,16 +255,17 @@ export class ToolExecutionComponent extends Container {
 			return [];
 		}
 
-		if (this.hasRendererDefinition() && this.getRenderShell() === "self") {
+		if (this.isSelfFramed()) {
 			const contentLines = this.selfRenderContainer.render(width);
 			this.selfRenderHeight = contentLines.length;
+			this.selfRenderGap = this.stacked ? 0 : 1;
 			if (contentLines.length === 0 && this.imageComponents.length === 0) {
 				return [];
 			}
 
 			const lines: string[] = [];
 			if (contentLines.length > 0) {
-				lines.push("");
+				if (this.selfRenderGap > 0) lines.push("");
 				// Append in a loop: spreading hundreds of thousands of wrapped lines exceeds V8's argument limit.
 				for (const line of contentLines) lines.push(line);
 			}
@@ -269,11 +286,12 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
-		if (!this.hasRendererDefinition() || this.getRenderShell() !== "self") return super.handleMouse(event);
-		if (event.y <= 0 || event.y > this.selfRenderHeight) return undefined;
+		if (!this.isSelfFramed()) return super.handleMouse(event);
+		const y = event.y - this.selfRenderGap;
+		if (y < 0 || y >= this.selfRenderHeight) return undefined;
 		return this.selfRenderContainer.handleMouse({
 			...event,
-			y: event.y - 1,
+			y,
 			height: this.selfRenderHeight,
 		});
 	}

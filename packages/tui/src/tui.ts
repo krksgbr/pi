@@ -389,13 +389,15 @@ function sameLines(a: readonly string[], b: readonly string[]): boolean {
  * then keep array identity, so every ancestor container skips its copy too. Without this, each
  * frame of a long fullscreen transcript copied every rendered line once per nesting level.
  * Callers must treat the returned lines as read-only, like any component's cached render output.
+ * `renderChild` renders one child; it is called in order, once per child.
  */
 export function renderChildLines(
 	children: readonly Component[],
 	width: number,
 	previous: ChildLines | undefined,
+	renderChild: (child: Component) => readonly string[] = (child) => child.render(width),
 ): ChildLines {
-	const parts = children.map((child) => child.render(width));
+	const parts = children.map(renderChild);
 	if (
 		previous?.width === width &&
 		previous.children.length === children.length &&
@@ -468,7 +470,15 @@ export class Container implements Component {
 	}
 
 	render(width: number): readonly string[] {
-		this.childLines = renderChildLines(this.children, width, this.childLines);
+		return this.renderChildren(width, (child) => child.render(width));
+	}
+
+	/**
+	 * Stack the children as `renderChild` draws them, and keep that layout for mouse dispatch. Children are drawn in
+	 * order, so a subclass can tell each child about what was drawn above it.
+	 */
+	protected renderChildren(width: number, renderChild: (child: Component) => readonly string[]): readonly string[] {
+		this.childLines = renderChildLines(this.children, width, this.childLines, renderChild);
 		return this.childLines.lines;
 	}
 }
