@@ -2281,6 +2281,7 @@ export class InteractiveMode {
 				switchSession: async (sessionPath, options) => {
 					return this.handleResumeSession(sessionPath, options);
 				},
+				showBuiltinResumePicker: () => this.showSessionSelector(),
 				reload: async () => {
 					await this.handleReloadCommand();
 				},

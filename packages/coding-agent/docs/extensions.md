@@ -1787,6 +1787,8 @@ If multiple extensions register the same command name, Pi keeps them all and ass
 
 In interactive mode, `overrideBuiltin: true` claims a built-in slash command name instead of a suffixed one. The extension command then owns the unsuffixed name and its autocomplete entry, so the built-in no longer runs. Exactly one extension may claim a built-in name: when two do, the built-in stays active, both extension commands report a diagnostic, and they keep their suffixed invocation names. Built-in keyboard actions are not redirected in general; the exception is `app.session.resume`, which runs an overridden `/resume` command.
 
+A `/resume` override can call `ctx.showBuiltinResumePicker()` to fall back to Pi's picker without invoking the override again. Close any custom picker first. The call opens the built-in picker and returns immediately; Pi handles selection and session switching. It is available only in interactive mode.
+
 ```typescript
 pi.registerCommand("resume", {
   description: "Resume a repository-related session",

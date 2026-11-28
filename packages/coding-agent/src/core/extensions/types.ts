@@ -472,6 +472,9 @@ export interface ExtensionCommandContext extends ExtensionContext {
 		options?: { withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 	): Promise<{ cancelled: boolean }>;
 
+	/** Open Pi's built-in resume picker without dispatching `/resume` again. Interactive mode only. */
+	showBuiltinResumePicker(): void;
+
 	/** Reload extensions, skills, prompts, themes, and context files. */
 	reload(): Promise<void>;
 }
@@ -2443,6 +2446,7 @@ export interface ExtensionCommandContextActions {
 		sessionPath: string,
 		options?: { withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 	) => Promise<{ cancelled: boolean }>;
+	showBuiltinResumePicker?: () => void;
 	reload: () => Promise<void>;
 }
 

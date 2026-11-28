@@ -394,6 +394,7 @@ export class ExtensionRunner {
 	private forkHandler: ForkHandler = async () => ({ cancelled: false });
 	private navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
 	private switchSessionHandler: SwitchSessionHandler = async () => ({ cancelled: false });
+	private showBuiltinResumePickerHandler?: () => void;
 	private reloadHandler: ReloadHandler = async () => {};
 	private shutdownHandler: ShutdownHandler = () => {};
 	private shortcutDiagnostics: ResourceDiagnostic[] = [];
@@ -573,6 +574,7 @@ export class ExtensionRunner {
 	}
 
 	bindCommandContext(actions?: ExtensionCommandContextActions): void {
+		this.showBuiltinResumePickerHandler = actions?.showBuiltinResumePicker;
 		if (actions) {
 			this.waitForIdleFn = actions.waitForIdle;
 			this.newSessionHandler = actions.newSession;
@@ -1086,6 +1088,13 @@ export class ExtensionRunner {
 		context.switchSession = (sessionPath, options) => {
 			this.assertActive();
 			return this.switchSessionHandler(sessionPath, options);
+		};
+		context.showBuiltinResumePicker = () => {
+			this.assertActive();
+			if (!this.showBuiltinResumePickerHandler) {
+				throw new Error("showBuiltinResumePicker is only available in interactive mode");
+			}
+			this.showBuiltinResumePickerHandler();
 		};
 		context.reload = () => {
 			this.assertActive();
