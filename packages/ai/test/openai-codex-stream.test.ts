@@ -20,6 +20,9 @@ import { normalizeContext } from "../src/utils/transcript.ts";
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 
 afterEach(() => {
+	// Tests that switch to fake timers or spy on globals must not leak into tests that rely on real ones.
+	vi.useRealTimers();
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	if (originalAgentDir === undefined) {
 		delete process.env.PI_CODING_AGENT_DIR;
@@ -1982,6 +1985,199 @@ describe("openai-codex streaming", () => {
 			websocketFallbackActive: true,
 			lastWebSocketError: "WebSocket connect timeout after 50ms",
 		});
+	});
+
+	const codexModel: Model<"openai-codex-responses"> = {
+		id: "gpt-5.1-codex",
+		name: "GPT-5.1 Codex",
+		api: "openai-codex-responses",
+		provider: "openai-codex",
+		baseUrl: "https://chatgpt.com/backend-api",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 400000,
+		maxTokens: 128000,
+	};
+
+	const codexErrorCodes = (message: AssistantMessage) =>
+		(message.diagnostics ?? []).filter((d) => d.type === "codex_error").map((d) => d.details?.code);
+
+	// sha256("pi-codex-account/v1\0acc_test"); pinned so consumers deriving it independently stay in step.
+	const accTestFingerprint = "37045b80258b599457ee18ed104e14595d1ffa7e4b634cb707dd42ad57067986";
+
+	it("names the request's account by fingerprint and does not retry a usage limit", async () => {
+		const fetchMock = vi.fn(
+			async () =>
+				new Response(
+					JSON.stringify({ error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }),
+					{ status: 429, headers: { "content-type": "application/json", "retry-after": "86400" } },
+				),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+
+		const result = await streamOpenAICodexResponses(
+			codexModel,
+			normalizeContext({ systemPrompt: "", messages: [] }),
+			{
+				apiKey: mockToken(),
+				transport: "sse",
+				maxRetries: 1,
+			},
+		).result();
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(result.diagnostics?.filter((d) => d.type === "codex_error").map((d) => d.details)).toEqual([
+			{ code: "usage_limit_reached", account: accTestFingerprint },
+		]);
+	});
+
+	// Every HTTP 429 shares one display sentence; only the diagnostic tells exhaustion from a throttle.
+	it.each([
+		{ body: { error: { code: "usage_limit_reached", message: "limit", resets_at: 1 } }, code: "usage_limit_reached" },
+		{ body: { error: { type: "usage_not_included", message: "plan" } }, code: "usage_not_included" },
+		{ body: { error: { code: "rate_limit_exceeded", message: "slow" } }, code: "rate_limit_exceeded" },
+	])("records the HTTP error code $code as a codex_error diagnostic", async ({ body, code }) => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(
+				async () =>
+					new Response(JSON.stringify(body), { status: 429, headers: { "content-type": "application/json" } }),
+			),
+		);
+
+		const result = await streamOpenAICodexResponses(
+			codexModel,
+			normalizeContext({ systemPrompt: "", messages: [] }),
+			{
+				apiKey: mockToken(),
+				transport: "sse",
+				maxRetries: 0,
+			},
+		).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toMatch(/usage limit/);
+		expect(codexErrorCodes(result)).toEqual([code]);
+	});
+
+	it("still reports the failure when the account cannot be fingerprinted", async () => {
+		vi.spyOn(globalThis.crypto.subtle, "digest").mockRejectedValue(new Error("no Web Crypto"));
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(
+				async () =>
+					new Response(JSON.stringify({ error: { code: "usage_limit_reached", message: "limit" } }), {
+						status: 429,
+						headers: { "content-type": "application/json" },
+					}),
+			),
+		);
+
+		const result = await streamOpenAICodexResponses(
+			codexModel,
+			normalizeContext({ systemPrompt: "", messages: [] }),
+			{
+				apiKey: mockToken(),
+				transport: "sse",
+				maxRetries: 0,
+			},
+		).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.diagnostics?.filter((d) => d.type === "codex_error").map((d) => d.details)).toEqual([
+			{ code: "usage_limit_reached" },
+		]);
+	});
+
+	it("keeps retrying a throttle whose message only mentions usage_limit_reached", async () => {
+		const encoder = new TextEncoder();
+		const sse = buildSSEPayload({ status: "completed" });
+		let requests = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				requests++;
+				return requests === 1
+					? new Response(
+							JSON.stringify({
+								error: { code: "rate_limit_exceeded", message: "slow down before usage_limit_reached" },
+							}),
+							{ status: 429, headers: { "content-type": "application/json", "retry-after-ms": "0" } },
+						)
+					: new Response(
+							new ReadableStream<Uint8Array>({
+								start(controller) {
+									controller.enqueue(encoder.encode(sse));
+									controller.close();
+								},
+							}),
+							{ status: 200, headers: { "content-type": "text/event-stream" } },
+						);
+			}),
+		);
+
+		const result = await streamOpenAICodexResponses(
+			codexModel,
+			normalizeContext({ systemPrompt: "", messages: [] }),
+			{
+				apiKey: mockToken(),
+				transport: "sse",
+				maxRetries: 1,
+			},
+		).result();
+
+		expect(requests).toBe(2);
+		expect(result.stopReason).toBe("stop");
+	});
+
+	it.each([
+		{
+			name: "error.code",
+			event: { type: "error", error: { code: "usage_limit_reached", message: "The usage limit has been reached" } },
+		},
+		{
+			name: "error.type",
+			event: { type: "error", error: { type: "usage_limit_reached", message: "The usage limit has been reached" } },
+		},
+		{
+			name: "response.failed",
+			event: {
+				type: "response.failed",
+				response: { error: { type: "usage_limit_reached", message: "The usage limit has been reached" } },
+			},
+		},
+	])("records a websocket usage-limit code from $name", async ({ event }) => {
+		vi.stubGlobal("fetch", vi.fn());
+
+		class MockWebSocket extends EventTarget {
+			constructor() {
+				super();
+				queueMicrotask(() => this.dispatchEvent(new Event("open")));
+			}
+
+			send(): void {
+				queueMicrotask(() => {
+					this.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(event) }));
+				});
+			}
+
+			close(): void {}
+		}
+
+		vi.stubGlobal("WebSocket", MockWebSocket);
+
+		const result = await streamOpenAICodexResponses(
+			codexModel,
+			normalizeContext({ systemPrompt: "", messages: [] }),
+			{
+				apiKey: mockToken(),
+				transport: "websocket",
+			},
+		).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(codexErrorCodes(result)).toEqual(["usage_limit_reached"]);
 	});
 
 	it("reconnects once when the websocket connection limit is reached before output starts", async () => {

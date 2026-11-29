@@ -121,7 +121,28 @@ function isTerminalRateLimitError(errorText: string): boolean {
 	);
 }
 
+/**
+ * Subscription states, not throttles: a retry cannot succeed, and retrying first could replace the structured
+ * code with a retry-delay error. Matched against the parsed code only, so a throttle whose message merely
+ * mentions one keeps its retry.
+ */
+const TERMINAL_CODEX_ERROR_CODES = new Set(["usage_limit_reached", "usage_not_included"]);
+
+function parsedErrorCode(errorText: string): string | undefined {
+	try {
+		const error = (JSON.parse(errorText) as { error?: { code?: unknown; type?: unknown } })?.error;
+		const code = error?.code ?? error?.type;
+		return typeof code === "string" ? code : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function isRetryableError(status: number, errorText: string): boolean {
+	const code = parsedErrorCode(errorText);
+	if (code !== undefined && TERMINAL_CODEX_ERROR_CODES.has(code)) {
+		return false;
+	}
 	if (status === 429 && isTerminalRateLimitError(errorText)) {
 		return false;
 	}
@@ -263,13 +284,14 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			timestamp: Date.now(),
 		};
 
+		let accountId: string | undefined;
 		try {
 			const apiKey = options?.apiKey;
 			if (!apiKey) {
 				throw new Error(`No API key for provider: ${model.provider}`);
 			}
 
-			const accountId = extractAccountId(apiKey);
+			accountId = extractAccountId(apiKey);
 			const grammarToolInputProperties = createGrammarToolInputProperties(
 				getDeclaredTools(normalizedContext.messages),
 				model.compat?.supportsOpenAIGrammarTools ?? false,
@@ -457,7 +479,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 						statusText: response.statusText,
 					});
 					const info = await parseErrorResponse(fakeResponse);
-					throw new Error(info.friendlyMessage || info.message);
+					throw new CodexApiError(info.friendlyMessage || info.message, { code: info.code });
 				} catch (error) {
 					if (error instanceof Error) {
 						if (error.name === "AbortError" || error.message === "Request was aborted") {
@@ -503,6 +525,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 		} catch (error) {
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = formatProviderError(normalizeProviderError(error));
+			await recordCodexErrorCode(output, error, accountId);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
@@ -762,7 +785,15 @@ function isPreviousResponseNotFoundError(error: unknown): boolean {
 function extractCodexEventError(event: Record<string, unknown>): { code?: string; message?: string } {
 	const nested = event.error && typeof event.error === "object" ? (event.error as Record<string, unknown>) : undefined;
 	return {
-		code: typeof event.code === "string" ? event.code : typeof nested?.code === "string" ? nested.code : undefined,
+		// Like HTTP error bodies, events may name the failure in `error.type` instead of `error.code`.
+		code:
+			typeof event.code === "string"
+				? event.code
+				: typeof nested?.code === "string"
+					? nested.code
+					: typeof nested?.type === "string"
+						? nested.type
+						: undefined,
 		message:
 			typeof event.message === "string"
 				? event.message
@@ -797,8 +828,9 @@ async function* mapCodexEvents(
 		}
 
 		if (type === "response.failed") {
-			const response = (event as { response?: { error?: { code?: string; message?: string } } }).response;
-			const code = response?.error?.code;
+			const response = (event as { response?: { error?: { code?: string; type?: string; message?: string } } })
+				.response;
+			const code = response?.error?.code ?? response?.error?.type;
 			const message = response?.error?.message;
 			throw new CodexApiError(message || "Codex response failed", { code, payload: event });
 		}
@@ -1617,10 +1649,58 @@ async function processWebSocketStream(
 // Error Handling
 // ============================================================================
 
-async function parseErrorResponse(response: Response): Promise<{ message: string; friendlyMessage?: string }> {
+/**
+ * A stable, non-reversible name for a ChatGPT account. Diagnostics use it to say which account a failed
+ * request used without storing the account ID in session files.
+ */
+async function codexAccountFingerprint(accountId: string): Promise<string | undefined> {
+	try {
+		const digest = await globalThis.crypto.subtle.digest(
+			"SHA-256",
+			new TextEncoder().encode(`pi-codex-account/v1\0${accountId}`),
+		);
+		return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+	} catch {
+		// Best effort: a runtime without Web Crypto still reports the failure, just without the account.
+		return undefined;
+	}
+}
+
+const MAX_CODEX_ERROR_CAUSE_DEPTH = 5;
+
+/**
+ * Keep the backend's machine-readable error code, and the account the request used, on the failed message.
+ * The display text cannot carry the code: every HTTP 429 shares one "usage limit" sentence, whatever its
+ * code. Extensions that act on a specific failure, such as `usage_limit_reached`, read the `codex_error`
+ * diagnostic: `details.code` and, when known, `details.account` (see {@link codexAccountFingerprint}).
+ */
+async function recordCodexErrorCode(
+	output: AssistantMessage,
+	error: unknown,
+	accountId: string | undefined,
+): Promise<void> {
+	let cause: unknown = error;
+	for (let depth = 0; depth <= MAX_CODEX_ERROR_CAUSE_DEPTH && cause instanceof Error; depth++) {
+		if (cause instanceof CodexApiError && cause.code) {
+			const account = accountId === undefined ? undefined : await codexAccountFingerprint(accountId);
+			appendAssistantMessageDiagnostic(output, {
+				type: "codex_error",
+				timestamp: Date.now(),
+				details: account === undefined ? { code: cause.code } : { code: cause.code, account },
+			});
+			return;
+		}
+		cause = cause.cause;
+	}
+}
+
+async function parseErrorResponse(
+	response: Response,
+): Promise<{ message: string; friendlyMessage?: string; code?: string }> {
 	const raw = await response.text();
 	let message = raw || response.statusText || "Request failed";
 	let friendlyMessage: string | undefined;
+	let code: string | undefined;
 
 	try {
 		const parsed = JSON.parse(raw) as {
@@ -1628,8 +1708,11 @@ async function parseErrorResponse(response: Response): Promise<{ message: string
 		};
 		const err = parsed?.error;
 		if (err) {
-			const code = err.code || err.type || "";
-			if (/usage_limit_reached|usage_not_included|rate_limit_exceeded/i.test(code) || response.status === 429) {
+			code = err.code || err.type || undefined;
+			if (
+				/usage_limit_reached|usage_not_included|rate_limit_exceeded/i.test(code ?? "") ||
+				response.status === 429
+			) {
 				const plan = err.plan_type ? ` (${err.plan_type.toLowerCase()} plan)` : "";
 				const mins = err.resets_at
 					? Math.max(0, Math.round((err.resets_at * 1000 - Date.now()) / 60000))
@@ -1641,7 +1724,7 @@ async function parseErrorResponse(response: Response): Promise<{ message: string
 		}
 	} catch {}
 
-	return { message, friendlyMessage };
+	return { message, friendlyMessage, code };
 }
 
 // ============================================================================
