@@ -33,6 +33,7 @@ import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
 import { SseDecoder } from "../utils/sse.ts";
 import { getDeclaredTools, normalizeContext, resolveTranscript } from "../utils/transcript.ts";
 import { uuidv7 } from "../utils/uuid.ts";
+import { observeCodexQuota } from "./codex-quota.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import { convertResponsesMessages, prepareResponsesPrompt, processResponsesStream } from "./openai-responses-shared.ts";
@@ -284,6 +285,24 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			timestamp: Date.now(),
 		};
 
+		const finish = async (overflow: boolean, accountId: string) => {
+			if (options?.signal?.aborted) throw new Error("Request was aborted");
+			assertSuccessfulOutput(output);
+			if (overflow) {
+				const account = await codexAccountFingerprint(accountId);
+				if (options?.signal?.aborted) throw new Error("Request was aborted");
+				if (account !== undefined) {
+					appendAssistantMessageDiagnostic(output, {
+						type: "codex_credit_overflow",
+						timestamp: Date.now(),
+						details: { account },
+					});
+				}
+			}
+			stream.push({ type: "done", reason: output.stopReason, message: output });
+			stream.end();
+		};
+
 		let accountId: string | undefined;
 		try {
 			const apiKey = options?.apiKey;
@@ -346,7 +365,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 				while (true) {
 					websocketStarted = false;
 					try {
-						await processWebSocketStream(
+						const overflow = await processWebSocketStream(
 							resolveCodexWebSocketUrl(model.baseUrl),
 							body,
 							websocketHeaders,
@@ -367,17 +386,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 							grammarToolInputProperties,
 							options,
 						);
-
-						if (options?.signal?.aborted) {
-							throw new Error("Request was aborted");
-						}
-						assertSuccessfulOutput(output);
-						stream.push({
-							type: "done",
-							reason: output.stopReason,
-							message: output,
-						});
-						stream.end();
+						await finish(overflow, accountId);
 						return;
 					} catch (error) {
 						const aborted = options?.signal?.aborted;
@@ -513,15 +522,8 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 				startEmitted = true;
 				stream.push({ type: "start", partial: output });
 			}
-			await processStream(response, output, stream, model, grammarToolInputProperties, options);
-
-			if (options?.signal?.aborted) {
-				throw new Error("Request was aborted");
-			}
-
-			assertSuccessfulOutput(output);
-			stream.push({ type: "done", reason: output.stopReason, message: output });
-			stream.end();
+			const overflow = await processStream(response, output, stream, model, grammarToolInputProperties, options);
+			await finish(overflow, accountId);
 		} catch (error) {
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = formatProviderError(normalizeProviderError(error));
@@ -719,9 +721,10 @@ async function processStream(
 	model: Model<"openai-codex-responses">,
 	grammarToolInputProperties: ReadonlyMap<string, string>,
 	options?: OpenAICodexResponsesOptions,
-): Promise<void> {
+): Promise<boolean> {
+	const quota = observeCodexQuota(response.headers);
 	await processResponsesStream(
-		mapCodexEvents(parseSSE(response, options?.signal), output, model, options?.onProviderStreamEvent),
+		mapCodexEvents(parseSSE(response, options?.signal), output, model, options?.onProviderStreamEvent, quota),
 		output,
 		stream,
 		model,
@@ -732,6 +735,7 @@ async function processStream(
 			applyServiceTierPricing: (usage, serviceTier) => applyServiceTierPricing(usage, serviceTier, model),
 		},
 	);
+	return quota.overflow;
 }
 
 class CodexApiError extends Error {
@@ -808,8 +812,10 @@ async function* mapCodexEvents(
 	output: AssistantMessage,
 	model: Model<"openai-codex-responses">,
 	onProviderStreamEvent: StreamOptions["onProviderStreamEvent"] | undefined,
+	quota: ReturnType<typeof observeCodexQuota>,
 ): AsyncGenerator<ResponseStreamEvent> {
 	for await (const event of events) {
+		if (event.type === "codex.rate_limits") quota.observe(event);
 		try {
 			await onProviderStreamEvent?.(event, model);
 		} catch (error) {
@@ -1563,7 +1569,7 @@ async function processWebSocketStream(
 	accountId: string,
 	grammarToolInputProperties: ReadonlyMap<string, string>,
 	options?: OpenAICodexResponsesOptions,
-): Promise<void> {
+): Promise<boolean> {
 	const { socket, entry, reused, release } = await acquireWebSocket(
 		url,
 		headers,
@@ -1597,6 +1603,7 @@ async function processWebSocketStream(
 			stats.lastPreviousResponseId = undefined;
 		}
 	}
+	const quota = observeCodexQuota();
 	try {
 		socket.send(JSON.stringify({ type: "response.create", ...requestBody }));
 		await processResponsesStream(
@@ -1606,6 +1613,7 @@ async function processWebSocketStream(
 					output,
 					model,
 					options?.onProviderStreamEvent,
+					quota,
 				),
 				onStart,
 			),
@@ -1634,6 +1642,7 @@ async function processWebSocketStream(
 				lastResponseItems: responseItems,
 			};
 		}
+		return quota.overflow;
 	} catch (error) {
 		if (entry) {
 			entry.continuation = undefined;

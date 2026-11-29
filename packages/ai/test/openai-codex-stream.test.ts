@@ -2006,6 +2006,98 @@ describe("openai-codex streaming", () => {
 	// sha256("pi-codex-account/v1\0acc_test"); pinned so consumers deriving it independently stay in step.
 	const accTestFingerprint = "37045b80258b599457ee18ed104e14595d1ffa7e4b634cb707dd42ad57067986";
 
+	const overflowDetails = (message: AssistantMessage) =>
+		(message.diagnostics ?? []).filter((d) => d.type === "codex_credit_overflow").map((d) => d.details);
+
+	it.each([
+		{ name: "exhausted core quota with finite credits", percent: "100", expected: true },
+		{ name: "some core quota left", percent: "99.9", expected: false },
+		{ name: "no finite credits left", percent: "100", balance: "0", expected: false },
+		{ name: "no credit entitlement", percent: "100", hasCredits: "false", expected: false },
+		{ name: "credits with no reported balance", percent: "100", balance: null, expected: true },
+		{ name: "unlimited credits", percent: "100", unlimited: "true", expected: false },
+		{ name: "missing core percentages", percent: "", expected: false },
+	])(
+		"handles $name on successful SSE",
+		async ({ percent, balance = "42.5", hasCredits = "true", unlimited = "false", expected }) => {
+			const result = await streamOpenAICodexResponses(codexModel, normalizeContext({ messages: [] }), {
+				apiKey: mockToken(),
+				transport: "sse",
+				fetch: async () =>
+					new Response(buildSSEPayload({ status: "completed" }), {
+						headers: {
+							"x-codex-primary-used-percent": percent,
+							"x-codex-other-primary-used-percent": "100",
+							"x-codex-credits-has-credits": hasCredits,
+							"x-codex-credits-unlimited": unlimited,
+							...(balance === null ? {} : { "x-codex-credits-balance": balance }),
+						},
+					}),
+			}).result();
+
+			expect(result.stopReason).toBe("stop");
+			expect(overflowDetails(result)).toEqual(expected ? [{ account: accTestFingerprint }] : []);
+		},
+	);
+
+	it("reports core quota overflow from WebSocket events without leaking it to later requests", async () => {
+		let sent = 0;
+		class MockWebSocket extends EventTarget {
+			readyState = 1;
+
+			constructor() {
+				super();
+				queueMicrotask(() => this.dispatchEvent(new Event("open")));
+			}
+
+			send() {
+				const index = sent++;
+				const quota = {
+					type: "codex.rate_limits",
+					metered_limit_name: index === 1 ? "codex_other" : "codex",
+					rate_limits:
+						index === 0
+							? { allowed: false, limit_reached: true }
+							: { secondary: { used_percent: 100, window_minutes: 10080, reset_at: 1800000000 } },
+					credits: { has_credits: true, unlimited: false, balance: null },
+				};
+				const terminal =
+					index === 2
+						? { type: "response.failed", response: { error: { code: "usage_not_included" } } }
+						: { type: "response.completed", response: { id: `resp_${index}`, status: "completed" } };
+				queueMicrotask(() => {
+					for (const event of [quota, terminal]) {
+						this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+					}
+				});
+			}
+
+			close() {}
+		}
+		vi.stubGlobal("WebSocket", MockWebSocket);
+		const fetchMock = vi.fn(async () => {
+			throw new Error("Unexpected HTTP fallback");
+		});
+		const run = () =>
+			streamOpenAICodexResponses(codexModel, normalizeContext({ messages: [] }), {
+				apiKey: mockToken(),
+				sessionId: "quota-telemetry",
+				transport: "websocket",
+				fetch: fetchMock,
+				maxRetries: 0,
+			}).result();
+
+		const core = await run();
+		expect(core.stopReason).toBe("stop");
+		expect(overflowDetails(core)).toEqual([{ account: accTestFingerprint }]);
+		const other = await run();
+		expect(other.stopReason).toBe("stop");
+		expect(overflowDetails(other)).toEqual([]);
+		const failed = await run();
+		expect(failed.stopReason).toBe("error");
+		expect(overflowDetails(failed)).toEqual([]);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
 	it("names the request's account by fingerprint and does not retry a usage limit", async () => {
 		const fetchMock = vi.fn(
 			async () =>
