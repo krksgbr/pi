@@ -42,6 +42,7 @@ import type {
 	JsonObject,
 	Model,
 	ProviderHeaders,
+	ProviderId,
 	SystemMessage,
 	TextContent,
 	ToolResultMessage,
@@ -107,6 +108,7 @@ import {
 	type ExtensionMode,
 	ExtensionRunner,
 	type ExtensionUIContext,
+	type FailedTurnRecovery,
 	type InputSource,
 	type MessageEndEvent,
 	type MessageStartEvent,
@@ -577,6 +579,9 @@ export class AgentSession {
 	 * retry is routed with it as `failed`, since the context no longer contains it.
 	 */
 	private _failedResponse: AssistantMessage | undefined;
+	private _recoveringFailedTurn = false;
+	private _modelSelectionVersion = 0;
+	private _scheduledFailedTurnRecovery: ReturnType<typeof setTimeout> | undefined;
 
 	// Bash execution state
 	private readonly _bashAbortControllers = new Set<AbortController>();
@@ -735,14 +740,14 @@ export class AgentSession {
 		throw new Error(formatNoApiKeyFoundMessage(model.provider));
 	}
 
-	private _getSummarizationModel(): Model<Api> {
+	private _getSummarizationModel(avoidProvider?: ProviderId): Model<Api> {
 		const configuredModel = this.settingsManager.getSummarizationSettings().model;
 		if (configuredModel) {
 			const model = findExactModelReferenceMatch(configuredModel, [...this._modelRuntime.getModels()]);
 			if (!model) {
 				throw new Error(`Configured summarization model "${configuredModel}" was not found.`);
 			}
-			return model;
+			if (model.provider !== avoidProvider) return model;
 		}
 
 		const model = this.model;
@@ -1825,7 +1830,11 @@ export class AgentSession {
 		this._isEmittingAgentSettled = true;
 		try {
 			const aborted = this._agentRunAbortRequested;
-			await this._extensionRunner.emit({ type: "agent_settled", aborted });
+			await this._extensionRunner.emit({
+				type: "agent_settled",
+				aborted,
+				...(this._scheduledFailedTurnRecovery && { recoveryScheduled: true as const }),
+			});
 			this._emit({ type: "agent_settled", aborted: this._agentRunAbortRequested });
 		} finally {
 			this._isEmittingAgentSettled = false;
@@ -2173,6 +2182,7 @@ export class AgentSession {
 	 */
 	dispose(): void {
 		this._inputClosed = true;
+		this.cancelScheduledFailedTurnRecovery();
 		this._deferredCustomSubmissions.length = 0;
 		this._cancelInputAdmission("Input cancelled by session disposal");
 		this._agentRunAbortController?.abort();
@@ -2759,6 +2769,7 @@ export class AgentSession {
 		onStarted?: () => void,
 		admission?: InputAdmission,
 	): Promise<void> {
+		this.cancelScheduledFailedTurnRecovery();
 		this._isAgentRunActive = true;
 		this._agentRunAbortController = new AbortController();
 		let messages: AgentMessage[];
@@ -2786,13 +2797,20 @@ export class AgentSession {
 		// The run records the loadout in the transcript; restored tools that did not register by now
 		// are dropped, so a tool that never registers does not stay pending.
 		this._pendingToolNames.clear();
+		await this._runAgentLoop(async () => {
+			await this.agent.prompt(messages);
+			return true;
+		});
+	}
+
+	private async _runAgentLoop(start: () => Promise<boolean>): Promise<void> {
 		let runError: unknown;
 		try {
-			await this.agent.prompt(messages);
+			if (!(await start())) return;
 			while (true) {
 				const decision = await this._handlePostAgentRun();
 				if (decision === "terminate" || this._agentRunAbortRequested) break;
-				if (decision === "ordinary" && !(await this._runBeforeSettleBoundary())) break;
+				if (decision === "ordinary" && (await this._runBeforeSettleBoundary()) !== "continue") break;
 				if (this._agentRunAbortRequested) break;
 				await this.agent.continue();
 			}
@@ -2805,6 +2823,7 @@ export class AgentSession {
 			} finally {
 				if (this._agentRunAbortRequested) this._finishCancelledRetry();
 				this._failedResponse = undefined;
+				this._recoveringFailedTurn = false;
 				this._runSystemPromptOptions = undefined;
 				this._flushPendingBashMessages();
 				this._flushPendingCustomMessages();
@@ -2934,7 +2953,7 @@ export class AgentSession {
 		}
 		if (!message) return this.agent.hasQueuedMessages() ? "continue" : "ordinary";
 
-		if (await this._prepareRetry(message)) {
+		if (!this._recoveringFailedTurn && (await this._prepareRetry(message))) {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = message;
 			return this._agentRunAbortRequested ? "terminate" : "continue";
@@ -2944,6 +2963,17 @@ export class AgentSession {
 			return "terminate";
 		}
 		this._finishFailedRetry(message);
+		// A terminal failure can have its own compaction policy. Run the boundary before
+		// threshold compaction, but leave explicit overflow recovery and queued input in charge.
+		if (message.stopReason === "error" && !this.agent.hasQueuedMessages()) {
+			if (this._recoveringFailedTurn) return "terminate";
+			if (!isContextOverflow(message) && this._extensionRunner.hasHandlers("agent_before_settle")) {
+				const decision = await this._runBeforeSettleBoundary();
+				if (decision !== "ordinary") return decision;
+				if (!this._agentRunAbortRequested && (await this._checkCompaction(message))) return "continue";
+				return "terminate";
+			}
+		}
 		if (await this._checkCompaction(message)) {
 			return this._agentRunAbortRequested ? "terminate" : "continue";
 		}
@@ -2952,27 +2982,189 @@ export class AgentSession {
 		return !this._agentRunAbortRequested && this.agent.hasQueuedMessages() ? "continue" : "ordinary";
 	}
 
-	private async _runBeforeSettleBoundary(): Promise<boolean> {
-		if (!this._extensionRunner.hasHandlers("agent_before_settle")) return this.agent.hasQueuedMessages();
+	private async _runBeforeSettleBoundary(): Promise<"ordinary" | "continue" | "terminate"> {
+		if (!this._extensionRunner.hasHandlers("agent_before_settle")) {
+			return this.agent.hasQueuedMessages() ? "continue" : "ordinary";
+		}
 		this._isBeforeSettle = true;
 		this._abortDuringBeforeSettle = false;
+		const selectionVersion = this._modelSelectionVersion;
 		try {
 			const result = await this._extensionRunner.emitBoundary(
-				{ type: "agent_before_settle", outcome: this._lastActivityOutcome },
+				{
+					type: "agent_before_settle",
+					outcome: this._lastActivityOutcome,
+					...(this._recoveringFailedTurn && { recovering: true as const }),
+				},
 				(entries) => this._buildBoundaryContext(entries, "agent_before_settle"),
 			);
 			this._commitBoundaryDrafts(result.entries);
 			this._flushPendingCustomMessages();
 			const finalContext = this._buildBoundaryContext([], "agent_before_settle");
-			if (this._abortDuringBeforeSettle) return false;
+			if (this._abortDuringBeforeSettle || this._agentRunAbortRequested) return "terminate";
 			const shouldContinue = result.continue || this.agent.hasQueuedMessages();
-			if (shouldContinue && !finalContext.canContinue) {
+			if (shouldContinue) {
+				if (finalContext.canContinue) return "continue";
 				if (result.continue) this._reportInvalidBoundaryContinuation("agent_before_settle");
-				return false;
 			}
-			return shouldContinue;
+			if (
+				!this._recoveringFailedTurn &&
+				result.recovery &&
+				this._lastActivityOutcome === "error" &&
+				selectionVersion === this._modelSelectionVersion
+			) {
+				const message = this._failedTurnToRecover(result.recovery.failedEntryId);
+				if (!message) return "ordinary";
+				if (result.recovery.kind === "wait") {
+					this._scheduleFailedTurnRecovery(result.recovery);
+					return "terminate";
+				}
+				const prepared = await this._prepareFailedTurnRecovery(result.recovery, message);
+				return prepared || this.agent.hasQueuedMessages() ? "continue" : "terminate";
+			}
+			return "ordinary";
 		} finally {
 			this._isBeforeSettle = false;
+		}
+	}
+
+	/** A recovery request must still name the terminal assistant entry, not completed work. */
+	private _failedTurnToRecover(entryId: string): AssistantMessage | undefined {
+		const projection = this.sessionManager.buildSessionProjection();
+		const last = projection.entries.findLast((entry) => entry.messages.length > 0);
+		const message = last?.messages.at(-1);
+		if (last?.sourceEntry.id !== entryId || message?.role !== "assistant" || message.stopReason !== "error") {
+			return undefined;
+		}
+		const preview = this._buildBoundaryContext(
+			[{ type: "context_edit", targetId: entryId, replacement: null }],
+			"agent_before_settle",
+		);
+		return preview.canContinue ? message : undefined;
+	}
+
+	private _scheduleFailedTurnRecovery(plan: Extract<FailedTurnRecovery, { kind: "wait" }>): void {
+		this.cancelScheduledFailedTurnRecovery();
+		const delay = plan.resumeAt - Date.now();
+		if (!Number.isFinite(delay) || delay > 2_147_483_647) {
+			this._reportFailedTurnRecoveryError("Invalid resume time");
+			return;
+		}
+		const runner = this._extensionRunner;
+		const sessionId = this.sessionId;
+		const model = this.model;
+		const runPrompt = this._runSystemPromptOptions;
+		const wake = async () => {
+			if (this._scheduledFailedTurnRecovery !== timer) return;
+			if (this._isEmittingAgentSettled) {
+				// The deadline arrived while an extension was settling the original run.
+				this._deferredSettledActions.push(wake);
+				return;
+			}
+			if (this._isAgentRunActive) await this.waitForIdle();
+			if (this._scheduledFailedTurnRecovery !== timer) return;
+			this._scheduledFailedTurnRecovery = undefined;
+			if (
+				this._inputClosed ||
+				!this.isIdle ||
+				this.isInputPending ||
+				this.agent.hasQueuedMessages() ||
+				this._extensionRunner !== runner ||
+				runner.signal.aborted ||
+				this.sessionId !== sessionId ||
+				this.model !== model
+			)
+				return;
+			const message = this._failedTurnToRecover(plan.failedEntryId);
+			if (!message) return;
+			this._isAgentRunActive = true;
+			this._agentRunAbortController = new AbortController();
+			// Exact per-run prompt overrides are intentionally not in the transcript.
+			this._runSystemPromptOptions = runPrompt;
+			try {
+				await this._runAgentLoop(async () => {
+					const prepared = await this._prepareFailedTurnRecovery(plan, message);
+					if (this._agentRunAbortRequested || (!prepared && !this.agent.hasQueuedMessages())) return false;
+					await this.agent.continue();
+					return true;
+				});
+			} catch (error) {
+				if (!runner.signal.aborted) this._reportFailedTurnRecoveryError(error);
+			}
+		};
+		const timer = setTimeout(
+			() => {
+				void wake();
+			},
+			Math.max(0, delay),
+		);
+		timer.unref();
+		this._scheduledFailedTurnRecovery = timer;
+		runner
+			.getUIContext()
+			.notify(
+				`Quota reached. This turn will ${plan.compact ? "compact and " : ""}resume at ${new Date(plan.resumeAt).toLocaleTimeString()}. Esc cancels.`,
+				"warning",
+			);
+	}
+
+	/** Cancel an idle resume without aborting unrelated work. Returns true if a timer was removed. */
+	cancelScheduledFailedTurnRecovery(): boolean {
+		if (!this._scheduledFailedTurnRecovery) return false;
+		clearTimeout(this._scheduledFailedTurnRecovery);
+		this._scheduledFailedTurnRecovery = undefined;
+		return true;
+	}
+
+	private _reportFailedTurnRecoveryError(error: unknown): void {
+		this._extensionRunner.emitError({
+			extensionPath: "<runtime>",
+			event: "agent_before_settle",
+			error: `Cannot resume the failed turn: ${error instanceof Error ? error.message : String(error)}`,
+		});
+	}
+
+	private async _prepareFailedTurnRecovery(plan: FailedTurnRecovery, message: AssistantMessage): Promise<boolean> {
+		const signal = this.runSignal;
+		const selectionVersion = this._modelSelectionVersion;
+		this._recoveringFailedTurn = true;
+		try {
+			if (plan.kind === "handoff") {
+				await this._setModel(plan.model, {}, { signal, selectionVersion });
+				signal?.throwIfAborted();
+				if (selectionVersion !== this._modelSelectionVersion || this.model !== plan.model) return false;
+				this._extensionRunner
+					.getUIContext()
+					.notify(`Quota reached. Switching this session to ${plan.model.id} and resuming the turn.`, "warning");
+			}
+			if (!this._failedTurnToRecover(plan.failedEntryId) || this.agent.hasQueuedMessages()) return false;
+			this._omitRecoveryAttempt(message);
+			if (plan.kind === "handoff" || plan.compact) {
+				const model = this.model;
+				const branch = this.sessionManager.getBranch();
+				const preparation = prepareCompaction(branch, this.settingsManager.getCompactionSettings(model), {
+					retainPendingTurn: true,
+				});
+				if (preparation) {
+					await this._compact(undefined, undefined, {
+						preparation,
+						branch,
+						selectionVersion,
+						avoidProvider: plan.kind === "handoff" ? message.provider : undefined,
+					});
+				}
+				if (selectionVersion !== this._modelSelectionVersion || this.model !== model) return false;
+			}
+			signal?.throwIfAborted();
+			if (!this._buildBoundaryContext([], "agent_before_settle").canContinue) {
+				throw new Error("No user message or tool result remains to continue");
+			}
+			this._failedResponse = message;
+			return true;
+		} catch (error) {
+			if (!signal?.aborted && selectionVersion === this._modelSelectionVersion)
+				this._reportFailedTurnRecoveryError(error);
+			return false;
 		}
 	}
 
@@ -3069,6 +3261,7 @@ export class AgentSession {
 			);
 		}
 
+		this.cancelScheduledFailedTurnRecovery();
 		const admission = this.isStreaming
 			? undefined
 			: this._beginInputAdmission(text, options?.images, options?.source ?? "interactive");
@@ -3588,6 +3781,7 @@ export class AgentSession {
 	 * @param source Provenance for host-owned lifecycle cancellation. Defaults to an explicit user abort.
 	 */
 	async abort(source: AgentSessionAbortSource = "user"): Promise<void> {
+		this.cancelScheduledFailedTurnRecovery();
 		this._cancelInputAdmission(`Input cancelled by ${source === "user" ? "user abort" : "parent shutdown"}`);
 		this._agentRunAbortController?.abort();
 		this.abortRetry();
@@ -3636,9 +3830,20 @@ export class AgentSession {
 	 * @throws Error if no auth is configured for the model
 	 */
 	async setModel(model: Model<any>, options: ModelMutationOptions = {}): Promise<void> {
-		if (!(await this._modelRuntime.checkAuth(model.provider))) {
-			throw new Error(`No API key for ${model.provider}/${model.id}`);
-		}
+		this._modelSelectionVersion++;
+		this.cancelScheduledFailedTurnRecovery();
+		await this._setModel(model, options);
+	}
+
+	private async _setModel(
+		model: Model<any>,
+		options: ModelMutationOptions,
+		recovery?: { signal: AbortSignal | undefined; selectionVersion: number },
+	): Promise<void> {
+		const authenticated = await this._modelRuntime.checkAuth(model.provider, { signal: recovery?.signal });
+		recovery?.signal?.throwIfAborted();
+		if (recovery && recovery.selectionVersion !== this._modelSelectionVersion) return;
+		if (!authenticated) throw new Error(`No API key for ${model.provider}/${model.id}`);
 
 		const previousModel = this.model;
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(model);
@@ -3681,6 +3886,8 @@ export class AgentSession {
 		direction: "forward" | "backward" = "forward",
 		options: ModelMutationOptions = {},
 	): Promise<ModelCycleResult | undefined> {
+		this._modelSelectionVersion++;
+		this.cancelScheduledFailedTurnRecovery();
 		if (this._scopedModels.length > 0) {
 			return this._cycleScopedModel(direction, options);
 		}
@@ -3922,7 +4129,16 @@ export class AgentSession {
 	}
 
 	/** Input-requested compaction keeps its admission; public compact() cancels pending input first. */
-	private async _compact(customInstructions?: string, admission?: InputAdmission): Promise<CompactionResult> {
+	private async _compact(
+		customInstructions?: string,
+		admission?: InputAdmission,
+		recovery?: {
+			preparation: CompactionPreparation;
+			branch: SessionEntry[];
+			selectionVersion: number;
+			avoidProvider?: ProviderId;
+		},
+	): Promise<CompactionResult> {
 		if (admission) this._assertInputAdmission(admission);
 		if (this.isCompacting) throw new Error("Compaction is already in progress");
 		const controller = new AbortController();
@@ -3941,9 +4157,9 @@ export class AgentSession {
 			}
 
 			const settings = this.settingsManager.getCompactionSettings(model);
-			const pathEntries = this.sessionManager.getBranch();
+			const pathEntries = recovery?.branch ?? this.sessionManager.getBranch();
 
-			const preparation = prepareCompaction(pathEntries, settings);
+			const preparation = recovery?.preparation ?? prepareCompaction(pathEntries, settings);
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -3962,7 +4178,8 @@ export class AgentSession {
 					branchEntries: pathEntries,
 					customInstructions,
 					reason: "manual",
-					willRetry: false,
+					willRetry: recovery !== undefined,
+					...(recovery?.avoidProvider && { avoidProvider: recovery.avoidProvider }),
 					signal: this._compactionAbortController.signal,
 				})) as SessionBeforeCompactResult | undefined;
 
@@ -3978,6 +4195,12 @@ export class AgentSession {
 			}
 			if (admission) this._assertInputAdmission(admission);
 			controller.signal.throwIfAborted();
+			const assertRecoveryModel = () => {
+				if (recovery && (recovery.selectionVersion !== this._modelSelectionVersion || this.model !== model)) {
+					throw new Error("The model changed during recovery compaction");
+				}
+			};
+			assertRecoveryModel();
 			let summary: string;
 			let firstKeptEntryId: string;
 			let tokensBefore: number;
@@ -3995,7 +4218,7 @@ export class AgentSession {
 				// Shared default summary generator, also used by automatic compaction.
 				const result = await this._runDefaultCompaction(
 					preparation,
-					this._getSummarizationModel(),
+					this._getSummarizationModel(recovery?.avoidProvider),
 					customInstructions,
 					this._compactionAbortController.signal,
 					"manual",
@@ -4009,6 +4232,10 @@ export class AgentSession {
 
 			if (admission) this._assertInputAdmission(admission);
 			controller.signal.throwIfAborted();
+			if (recovery && firstKeptEntryId !== preparation.firstKeptEntryId) {
+				throw new Error("Recovery compaction must retain the prepared turn boundary");
+			}
+			assertRecoveryModel();
 
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
 			const newEntries = this.sessionManager.getEntries();
@@ -4026,7 +4253,7 @@ export class AgentSession {
 					compactionEntry: savedCompactionEntry,
 					fromExtension,
 					reason: "manual",
-					willRetry: false,
+					willRetry: recovery !== undefined,
 				});
 			}
 
@@ -4047,7 +4274,7 @@ export class AgentSession {
 				reason: "manual",
 				result: compactionResult,
 				aborted: false,
-				willRetry: false,
+				willRetry: recovery !== undefined,
 			});
 			return compactionResult;
 		} catch (error) {
@@ -4868,6 +5095,7 @@ export class AgentSession {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
 
+		this.cancelScheduledFailedTurnRecovery();
 		this._cancelInputAdmission("Input cancelled by extension reload");
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
@@ -5189,6 +5417,7 @@ export class AgentSession {
 			return { cancelled: false };
 		}
 
+		this.cancelScheduledFailedTurnRecovery();
 		// A configured summarization model can be used even when the active model is unavailable.
 		const summarizationSettings = this.settingsManager.getSummarizationSettings();
 		if (options.summarize && !this.model && !summarizationSettings.model) {

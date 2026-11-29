@@ -70,6 +70,7 @@ export {
 	ExtensionRunner,
 	type ExtensionShortcut,
 	type ExtensionUIContext,
+	type FailedTurnRecovery,
 	type InlineExtension,
 	type LoadExtensionsResult,
 	type MessageRenderer,

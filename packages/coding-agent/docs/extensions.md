@@ -666,7 +666,7 @@ Inside `before_agent_start`, `event.systemPrompt` and `ctx.getSystemPrompt()` bo
 
 #### agent_start / agent_end / agent_before_settle / agent_settled
 
-`agent_start` fires when a low-level agent run begins. `agent_end` fires when that run ends, but Pi may still auto-retry, auto-compact and retry, or continue with queued follow-up messages. `agent_before_settle` is the final actionable boundary: it can append session entries and request one continuation. `agent_settled` is final and notification-only; use it for status integrations that need to know Pi will not continue running automatically.
+`agent_start` fires when a low-level agent run begins. `agent_end` fires when that run ends, but Pi may still auto-retry, auto-compact and retry, or continue with queued follow-up messages. `agent_before_settle` is the last actionable boundary: it can append entries, continue, or recover a failed turn. `agent_settled` reports that the current run stopped; when `event.recoveryScheduled` is set, another run is reserved for a future time.
 
 ```typescript
 pi.on("agent_start", async (_event, ctx) => {});
@@ -695,6 +695,10 @@ pi.on("agent_settled", async (event, ctx) => {
   // ctx.isIdle() is true; runs requested here start after all settled handlers finish.
 });
 ```
+
+A terminal failure can claim recovery by returning `recovery: { failedEntryId, kind: "wait", resumeAt, compact }` or `recovery: { failedEntryId, kind: "handoff", model }`. `resumeAt` is Unix milliseconds. The first recovery proposal is retained as `event.recovery` for later handlers. Pi accepts it only if it names the current terminal assistant entry and omitting that reply leaves a context the model can answer. A viable immediate continuation takes precedence. The wait leaves the session idle and lasts only as long as the live session; new input, model changes, navigation and shutdown cancel it. Handoff changes the model for that session only, then compacts. Pi's native summarizer bypasses the exhausted provider; custom `session_before_compact` handlers must honor `event.avoidProvider` too. Both paths leave the failed reply in history but omit it from provider context and resume without adding a user message. Recovery cannot schedule another recovery for the same interrupted turn.
+
+For terminal errors other than context overflow, Pi gives `agent_before_settle` a chance to choose recovery before ordinary threshold compaction. Other runs reach the boundary after native retry and compaction decisions.
 
 If the run is aborted while `agent_before_settle` handlers are running, valid returned entries are still committed, but requested continuation is suppressed. Work requested from `agent_settled` is deferred until every settled handler completes, so notification dispatch is non-reentrant.
 
@@ -747,7 +751,7 @@ pi.on("turn_end", async (event, ctx) => {
 });
 ```
 
-`turn_end` runs after the assistant and tool-result messages have been persisted and before the low-level `turn_end` event. Retry backoff and final-attempt recovery still happen after `agent_end`, preserving their existing lifecycle and queue ordering; `agent_before_settle` sees the repaired projection after that work completes. Boundary handlers run in extension load and registration order. Each handler sees prior proposals in `event.entries` and sees `event.context` rebuilt from them. Returning `entries` or `continue` replaces only that field; omitted fields preserve the current proposal. Allowed draft entry types are `custom`, `custom_message`, `context_edit`, and `compaction`. The complete proposal is validated before it is appended in list order after all handlers finish; a handler error is reported and later handlers still run. Validation prevents partially applied semantic errors, but persistence is not transactional.
+`turn_end` runs after the assistant and tool-result messages have been persisted and before the low-level `turn_end` event. Retry backoff and final-attempt recovery still happen after `agent_end`, preserving their existing lifecycle and queue ordering; `agent_before_settle` sees the repaired projection after native retry and overflow recovery complete. Boundary handlers run in extension load and registration order. Each handler sees prior proposals in `event.entries` and sees `event.context` rebuilt from them. Returning `entries` or `continue` replaces only that field; omitted fields preserve the current proposal. Allowed draft entry types are `custom`, `custom_message`, `context_edit`, and `compaction`. The complete proposal is validated before it is appended in list order after all handlers finish; a handler error is reported and later handlers still run. Validation prevents partially applied semantic errors, but persistence is not transactional.
 
 `continue: true` ensures one next provider request for that boundary invocation. If tool results, steering, or a follow-up already cause that request, they satisfy the decision and no additional request is made; otherwise Pi makes one context-only request. Error and aborted responses remain hard exits. `continue: false` never suppresses natural work. Guard continuation conditions: an unconditional `continue: true` is evaluated again after the next response and can create an endless loop. A `custom_message` draft contributes a user-role model message but is extension-authored: it does not run human input hooks, slash commands, skills, or prompt templates.
 

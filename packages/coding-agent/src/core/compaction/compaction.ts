@@ -793,6 +793,7 @@ function findProjectedCutPoint(
 	startIndex: number,
 	endIndex: number,
 	keepRecentTokens: number,
+	retainPendingTurn: boolean,
 ): CutPointResult {
 	const cutPoints: number[] = [];
 	for (let i = startIndex; i < endIndex; i++) {
@@ -817,32 +818,43 @@ function findProjectedCutPoint(
 		}
 	}
 
-	// A recovery attempt and its omission edits are context-invisible after the last
-	// visible input. Advance only for a closed suffix containing an omitted assistant
-	// attempt; arbitrary metadata must not move the cut past unsent input.
-	const suffix = entries.slice(cutIndex + 1, endIndex);
-	const isIntrinsicallyVisible = (entry: ProjectedSessionEntry): boolean =>
-		entry.sourceEntry.type !== "context_edit" && sessionEntryToContextMessages(entry.sourceEntry).length > 0;
-	const isOmitted = (entry: ProjectedSessionEntry): boolean =>
-		isIntrinsicallyVisible(entry) && entry.messages.length === 0;
-	const omittedSuffixIds = new Set(suffix.filter(isOmitted).map((entry) => entry.sourceEntry.id));
-	const hasExternalReplacement = suffix.some(
-		(entry) =>
-			entry.sourceEntry.type === "context_edit" &&
-			entry.sourceEntry.replacement !== null &&
-			!omittedSuffixIds.has(entry.sourceEntry.targetId),
-	);
-	const isRecoveryOmissionSuffix =
-		exceededBudget &&
-		!hasExternalReplacement &&
-		suffix.some(
-			(entry) =>
-				entry.sourceEntry.type === "message" && entry.sourceEntry.message.role === "assistant" && isOmitted(entry),
-		) &&
-		suffix.every(
-			(entry) => entry.sourceEntry.type !== "compaction" && (!isIntrinsicallyVisible(entry) || isOmitted(entry)),
+	if (retainPendingTurn) {
+		// Quota recovery resumes the current task and its completed tools verbatim.
+		const userIndex = entries.findLastIndex(
+			(entry, index) =>
+				index >= startIndex && index < endIndex && entry.messages.some(({ role }) => role === "user"),
 		);
-	if (isRecoveryOmissionSuffix) cutIndex++;
+		cutIndex = Math.min(cutIndex, userIndex === -1 ? startIndex : userIndex);
+	} else {
+		// A recovery attempt and its omission edits are context-invisible after the last
+		// visible input. Advance only for a closed suffix containing an omitted assistant
+		// attempt; arbitrary metadata must not move the cut past unsent input.
+		const suffix = entries.slice(cutIndex + 1, endIndex);
+		const isIntrinsicallyVisible = (entry: ProjectedSessionEntry): boolean =>
+			entry.sourceEntry.type !== "context_edit" && sessionEntryToContextMessages(entry.sourceEntry).length > 0;
+		const isOmitted = (entry: ProjectedSessionEntry): boolean =>
+			isIntrinsicallyVisible(entry) && entry.messages.length === 0;
+		const omittedSuffixIds = new Set(suffix.filter(isOmitted).map((entry) => entry.sourceEntry.id));
+		const hasExternalReplacement = suffix.some(
+			(entry) =>
+				entry.sourceEntry.type === "context_edit" &&
+				entry.sourceEntry.replacement !== null &&
+				!omittedSuffixIds.has(entry.sourceEntry.targetId),
+		);
+		const isRecoveryOmissionSuffix =
+			exceededBudget &&
+			!hasExternalReplacement &&
+			suffix.some(
+				(entry) =>
+					entry.sourceEntry.type === "message" &&
+					entry.sourceEntry.message.role === "assistant" &&
+					isOmitted(entry),
+			) &&
+			suffix.every(
+				(entry) => entry.sourceEntry.type !== "compaction" && (!isIntrinsicallyVisible(entry) || isOmitted(entry)),
+			);
+		if (isRecoveryOmissionSuffix) cutIndex++;
+	}
 
 	while (cutIndex > startIndex) {
 		const previous = entries[cutIndex - 1];
@@ -861,6 +873,8 @@ function findProjectedCutPoint(
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
+	// Leave the interrupted user turn and its tool results verbatim when recovery will resume it.
+	options?: { retainPendingTurn: true },
 ): CompactionPreparation | undefined {
 	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
 		return undefined;
@@ -884,7 +898,13 @@ export function prepareCompaction(
 	}
 	const boundaryEnd = projectedEntries.length;
 	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
-	const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+	const cutPoint = findProjectedCutPoint(
+		projectedEntries,
+		boundaryStart,
+		boundaryEnd,
+		settings.keepRecentTokens,
+		options?.retainPendingTurn ?? false,
+	);
 
 	const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
 	if (!firstKeptEntry?.id) return undefined;

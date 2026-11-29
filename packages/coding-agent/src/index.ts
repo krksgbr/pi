@@ -126,6 +126,7 @@ export type {
 	ExtensionUIDialogOptions,
 	ExtensionVirtualModel,
 	ExtensionWidgetOptions,
+	FailedTurnRecovery,
 	FindToolCallEvent,
 	GrepToolCallEvent,
 	InitialPromptErrorEvent,

@@ -851,8 +851,10 @@ export interface SessionBeforeCompactEvent {
 	customInstructions?: string;
 	/** What triggered the compaction: manual /compact, the context threshold, or context overflow recovery */
 	reason: "manual" | "threshold" | "overflow";
-	/** True when the aborted turn is retried after this compaction (overflow recovery) */
+	/** True when Pi intends to resume an interrupted turn after this compaction. */
 	willRetry: boolean;
+	/** The exhausted provider. Custom compaction handlers must not use it to summarize this handoff. */
+	avoidProvider?: ProviderId;
 	signal: AbortSignal;
 }
 
@@ -1099,16 +1101,32 @@ export interface BoundaryResult {
 	continue?: boolean;
 }
 
-/** Fired before final settlement. May append entries and ensure one next provider request. */
+/**
+ * Ask AgentSession to resume from the failed assistant reply's predecessor, without creating a prompt.
+ * Pi applies the plan once, only if the failed reply is still the last projected message. A wait
+ * belongs to the live session; new input, model changes, navigation and shutdown cancel it.
+ */
+export type FailedTurnRecovery = { failedEntryId: string } & (
+	| { kind: "wait"; resumeAt: number; compact: boolean }
+	| { kind: "handoff"; model: Model<Api> }
+);
+
+/** Fired before final settlement. May append entries, continue, or claim failed-turn recovery. */
 export interface AgentBeforeSettleEvent extends BoundaryState {
 	type: "agent_before_settle";
+	/** An earlier handler claimed recovery. */
+	recovery?: FailedTurnRecovery;
+	/** This is already the one automatic attempt to recover the interrupted turn. */
+	recovering?: true;
 }
 
-/** Fired after an agent run has fully settled and no automatic retry, compaction, or queued continuation will run. */
+/** Fired after the current run stops, even if a future recovery is scheduled. */
 export interface AgentSettledEvent {
 	type: "agent_settled";
 	/** Whether the run ended because it was aborted, for example with Escape. */
 	aborted: boolean;
+	/** Idle until a previously failed turn resumes. Other automatic continuations should yield. */
+	recoveryScheduled?: true;
 }
 
 export type UIPromptKind = "select" | "confirm" | "input" | "editor" | "custom";
@@ -1531,7 +1549,10 @@ export interface ContextEventResult {
 }
 
 export type TurnEndEventResult = BoundaryResult;
-export type AgentBeforeSettleEventResult = BoundaryResult;
+export interface AgentBeforeSettleEventResult extends BoundaryResult {
+	/** The first recovery request at this boundary wins, unless an immediate continuation is queued. */
+	recovery?: FailedTurnRecovery;
+}
 
 export type BeforeProviderRequestEventResult = unknown;
 

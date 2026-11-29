@@ -103,6 +103,7 @@ export type {
 	ExtensionUIDialogOptions,
 	ExtensionVirtualModel,
 	ExtensionWidgetOptions,
+	FailedTurnRecovery,
 	FindToolCallEvent,
 	FindToolResultEvent,
 	GetActiveToolsHandler,

@@ -27,6 +27,7 @@ import {
 import type { VirtualModelDefinition } from "../virtual-models.ts";
 import type {
 	AgentBeforeSettleEvent,
+	AgentBeforeSettleEventResult,
 	BeforeAgentStartCustomEvent,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
@@ -34,7 +35,6 @@ import type {
 	BeforeProviderHeadersEvent,
 	BeforeProviderRequestEvent,
 	BoundaryContextPreview,
-	BoundaryResult,
 	CacheWarmingDecisionEvent,
 	CacheWarmingDecisionEventResult,
 	CompactOptions,
@@ -225,13 +225,14 @@ export type ExtensionErrorListener = (error: ExtensionError) => void;
 
 type BoundaryBaseEvent =
 	| Omit<TurnEndEvent, "entries" | "continue" | "context">
-	| Omit<AgentBeforeSettleEvent, "entries" | "continue" | "context">;
+	| Omit<AgentBeforeSettleEvent, "entries" | "continue" | "context" | "recovery">;
 
 interface BoundaryDispatchResult {
 	entries: SessionBoundaryDraft[];
 	continue: boolean;
 	context: BoundaryContextPreview;
 	valid: boolean;
+	recovery?: AgentBeforeSettleEvent["recovery"];
 }
 
 export type NewSessionHandler = (options?: {
@@ -1110,6 +1111,7 @@ export class ExtensionRunner {
 		const ctx = this.createContext();
 		let entries: SessionBoundaryDraft[] = [];
 		let shouldContinue = false;
+		let recovery: AgentBeforeSettleEvent["recovery"];
 		let context = await buildContext(entries);
 		let valid = true;
 
@@ -1120,9 +1122,11 @@ export class ExtensionRunner {
 					entries,
 					continue: shouldContinue,
 					context,
+					...(recovery && { recovery }),
 				} as TurnEndEvent | AgentBeforeSettleEvent;
 				try {
-					const handlerResult = (await handler(event, ctx)) as BoundaryResult | undefined;
+					const handlerResult = (await handler(event, ctx)) as AgentBeforeSettleEventResult | undefined;
+					if (baseEvent.type === "agent_before_settle") recovery ??= handlerResult?.recovery;
 					if (handlerResult?.entries !== undefined) entries = handlerResult.entries;
 					if (handlerResult?.continue !== undefined) shouldContinue = handlerResult.continue;
 				} catch (err) {
@@ -1150,7 +1154,7 @@ export class ExtensionRunner {
 		}
 
 		return valid
-			? { entries, continue: shouldContinue, context, valid: true }
+			? { entries, continue: shouldContinue, context, valid: true, ...(recovery && { recovery }) }
 			: { entries: [], continue: false, context, valid: false };
 	}
 

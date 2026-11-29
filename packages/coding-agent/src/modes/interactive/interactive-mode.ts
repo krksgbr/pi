@@ -3365,6 +3365,8 @@ export class InteractiveMode {
 		this.defaultEditor.onEscape = () => {
 			if (this.session.isInputPending || this.session.isStreaming || this.session.runSignal !== undefined) {
 				this.restoreQueuedMessagesToEditor({ abort: true });
+			} else if (this.session.cancelScheduledFailedTurnRecovery()) {
+				this.showStatus("Scheduled turn resume canceled.");
 			} else if (this.session.isBashRunning) {
 				this.session.abortBash();
 			} else if (this.isBashMode) {
