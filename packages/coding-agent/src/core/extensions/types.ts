@@ -460,11 +460,8 @@ export interface ExtensionCommandContext extends ExtensionContext {
 		options?: { position?: "before" | "at"; withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 	): Promise<{ cancelled: boolean }>;
 
-	/** Navigate to a different point in the session tree. */
-	navigateTree(
-		targetId: string,
-		options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string },
-	): Promise<{ cancelled: boolean }>;
+	/** Navigate to an entry or start a root branch with caller-supplied context. */
+	navigateTree(target: TreeNavigationTarget, options?: TreeNavigationOptions): Promise<{ cancelled: boolean }>;
 
 	/** Switch to a different session file. */
 	switchSession(
@@ -892,9 +889,19 @@ export interface SessionShutdownEvent {
 	targetSessionFile?: string;
 }
 
-/** Preparation data for tree navigation */
+/** Pass an entry ID to revisit history, or seed a new root without calling a summarizer. */
+export type TreeNavigationTarget = string | { rootSummary: string };
+
+export interface TreeNavigationOptions {
+	summarize?: boolean;
+	customInstructions?: string;
+	replaceInstructions?: boolean;
+	label?: string;
+}
+
+/** Preparation data for tree navigation. A root handoff has no target entry or entries to summarize. */
 export interface TreePreparation {
-	targetId: string;
+	targetId: string | null;
 	oldLeafId: string | null;
 	commonAncestorId: string | null;
 	entriesToSummarize: SessionEntry[];
@@ -2467,10 +2474,7 @@ export interface ExtensionCommandContextActions {
 		entryId: string,
 		options?: { position?: "before" | "at"; withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 	) => Promise<{ cancelled: boolean }>;
-	navigateTree: (
-		targetId: string,
-		options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string },
-	) => Promise<{ cancelled: boolean }>;
+	navigateTree: ExtensionCommandContext["navigateTree"];
 	switchSession: (
 		sessionPath: string,
 		options?: { withSession?: (ctx: ReplacedSessionContext) => Promise<void> },

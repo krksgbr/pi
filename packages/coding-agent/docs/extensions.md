@@ -574,7 +574,7 @@ pi.on("session_compact_failed", async (event, ctx) => {
 
 #### session_before_tree / session_tree
 
-Fired on `/tree` navigation. See [Sessions](sessions.md) for tree navigation concepts.
+Fired on `/tree` navigation and programmatic `ctx.navigateTree()` calls. See [Sessions](sessions.md) for tree navigation concepts. For a caller-supplied root summary, `preparation.targetId` and `commonAncestorId` are `null`, and `entriesToSummarize` is empty. A handler can still cancel navigation, but cannot replace the supplied text.
 
 ```typescript
 pi.on("session_before_tree", async (event, ctx) => {
@@ -1427,9 +1427,9 @@ Options:
 - `position`: `"at"` duplicates the active path through the selected entry without restoring editor text
 - `withSession`: run post-switch work against a fresh replacement-session context. Do not use captured old `pi` / command `ctx`; see [Session replacement lifecycle and footguns](#session-replacement-lifecycle-and-footguns).
 
-### ctx.navigateTree(targetId, options?)
+### ctx.navigateTree(target, options?)
 
-Navigate to a different point in the session tree. Rejects while an agent response, manual or automatic compaction, or another tree navigation is active, even with `summarize: false`. These conflicts leave the active branch unchanged and reject the promise rather than returning `{ cancelled: true }`. Wait for the active operation to finish (for example, with `await ctx.waitForIdle()` in a command handler) and retry. It also rejects when `summarize` is set without an available model, or when the target entry does not exist:
+Navigate to an entry ID in the current session tree. Rejects while an agent response, compaction, or another tree navigation is active; the active branch stays unchanged. Wait for the active operation to finish (for example, with `await ctx.waitForIdle()` in a command handler) and retry. It also rejects if the entry does not exist or `summarize` is set without an available model:
 
 ```typescript
 const result = await ctx.navigateTree("entry-id-456", {
@@ -1445,6 +1445,12 @@ Options:
 - `customInstructions`: Custom instructions for the summarizer
 - `replaceInstructions`: If true, `customInstructions` replaces the default prompt instead of being appended
 - `label`: Label to attach to the branch summary entry (or target entry if not summarizing)
+
+Pass `{ rootSummary: text }` instead of an entry ID to start a branch with no ancestors. Pi stores the nonblank text verbatim as a branch summary and includes it as context in the next prompt. It keeps the old branch in the same session file, does not load an old prompt into the editor, and does not call a model. Only `label` applies to this target.
+
+```typescript
+await ctx.navigateTree({ rootSummary: "Decided to keep the existing API." });
+```
 
 ### ctx.switchSession(sessionPath, options?)
 

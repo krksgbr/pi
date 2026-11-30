@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { describe, expect, it } from "vitest";
@@ -348,6 +348,25 @@ describe("SessionManager append and tree traversal", () => {
 				expect(summaryEntry.fromId).toBe(id3);
 				expect(summaryEntry.summary).toBe("Summary of abandoned work");
 				expect(summaryEntry.usage).toEqual(usage);
+			}
+		});
+
+		it("keeps the source leaf if a root summary cannot be written", () => {
+			const dir = mkdtempSync(join(tmpdir(), "pi-branch-write-"));
+			try {
+				const session = SessionManager.create(dir, dir);
+				session.appendMessage(userMsg("old prompt"));
+				const sourceId = session.appendMessage(assistantMsg("old reply"));
+				const sessionFile = session.getSessionFile();
+				if (!sessionFile) throw new Error("Expected a disk-backed session");
+				rmSync(sessionFile);
+				mkdirSync(sessionFile);
+
+				expect(() => session.branchWithSummary(null, "handoff")).toThrow(/EISDIR/);
+				expect(session.getLeafId()).toBe(sourceId);
+				expect(session.getTree()).toHaveLength(1);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
 			}
 		});
 

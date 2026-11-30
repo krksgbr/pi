@@ -209,6 +209,8 @@ export type {
 	ToolRenderResultOptions,
 	ToolResultEvent,
 	ToolResultEventResult,
+	TreeNavigationOptions,
+	TreeNavigationTarget,
 	TurnEndEvent,
 	TurnEndEventResult,
 	TurnStartEvent,

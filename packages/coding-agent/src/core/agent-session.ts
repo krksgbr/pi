@@ -127,6 +127,8 @@ import {
 	type ToolExposure,
 	type ToolInfo,
 	type ToolLoadout,
+	type TreeNavigationOptions,
+	type TreeNavigationTarget,
 	type TreePreparation,
 	type TurnStartEvent,
 	wrapRegisteredTools,
@@ -449,7 +451,7 @@ function estimateMessagesTokens(messages: AgentMessage[]): number {
 }
 
 /** Where the leaf moves when the tree is navigated to an entry. */
-export interface TreeNavigationTarget {
+interface ResolvedTreeNavigationTarget {
 	/** New leaf, or null for the root */
 	newLeafId: string | null;
 	/** Text of a selected user or custom message, put back in the editor */
@@ -460,7 +462,7 @@ export interface TreeNavigationTarget {
  * Resolve where the leaf moves when navigating the tree to an entry. A user or custom message
  * moves the leaf to its parent and returns its text for the editor; any other entry becomes the leaf.
  */
-export function resolveTreeNavigationTarget(entry: SessionEntry): TreeNavigationTarget {
+export function resolveTreeNavigationTarget(entry: SessionEntry): ResolvedTreeNavigationTarget {
 	if (entry.type === "message" && entry.message.role === "user") {
 		return { newLeafId: entry.parentId, editorText: contentText(entry.message.content, "") };
 	}
@@ -5411,19 +5413,12 @@ export class AgentSession {
 	// =========================================================================
 
 	/**
-	 * Navigate to a different node in the session tree.
-	 * Unlike fork() which creates a new session file, this stays in the same file.
-	 *
-	 * @param targetId The entry ID to navigate to
-	 * @param options.summarize Whether user wants to summarize abandoned branch
-	 * @param options.customInstructions Custom instructions for summarizer
-	 * @param options.replaceInstructions If true, customInstructions replaces the default prompt
-	 * @param options.label Label to attach to the branch summary entry
-	 * @returns Result with editorText (if user message) and cancelled status
+	 * Move within the same session file. An entry ID revisits existing history;
+	 * a caller-supplied root summary starts a new branch without replaying any of it.
 	 */
 	async navigateTree(
-		targetId: string,
-		options: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string } = {},
+		target: TreeNavigationTarget,
+		options: TreeNavigationOptions = {},
 	): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean; summaryEntry?: BranchSummaryEntry }> {
 		if (this.isStreaming || this._promptPreflightCount > 0) {
 			throw new Error("Wait for the current response to finish before navigating the session tree.");
@@ -5434,33 +5429,38 @@ export class AgentSession {
 			);
 		}
 
+		const [targetId, rootSummary] = typeof target === "string" ? [target, undefined] : [null, target.rootSummary];
 		const oldLeafId = this.sessionManager.getLeafId();
-		const targetEntry = this.sessionManager.getEntry(targetId);
-		if (!targetEntry) {
+		const targetEntry = targetId === null ? undefined : this.sessionManager.getEntry(targetId);
+		if (targetId !== null && !targetEntry) {
 			throw new Error(`Entry ${targetId} not found`);
 		}
-		const { newLeafId, editorText } = resolveTreeNavigationTarget(targetEntry);
+		const { newLeafId, editorText }: ResolvedTreeNavigationTarget = targetEntry
+			? resolveTreeNavigationTarget(targetEntry)
+			: { newLeafId: null };
 
-		// No-op only when the selected entry is the leaf and stays the leaf. A user or custom message at the
-		// leaf moves it to the parent; one whose parent is the leaf still returns its text for the editor.
-		if (targetId === oldLeafId && newLeafId === targetId) {
+		// Revisiting the leaf is a no-op only if it stays the leaf. Rewinding a user or custom
+		// message moves to its parent and returns the message text for the editor.
+		if (targetId !== null && targetId === oldLeafId && newLeafId === targetId) {
 			return { cancelled: false };
+		}
+		if (rootSummary !== undefined && !rootSummary.trim()) {
+			throw new Error("A root branch needs non-empty summary text.");
 		}
 
 		this.cancelScheduledFailedTurnRecovery();
-		// A configured summarization model can be used even when the active model is unavailable.
+		const wantsGeneratedSummary = targetId !== null && (options.summarize ?? false);
 		const summarizationSettings = this.settingsManager.getSummarizationSettings();
-		if (options.summarize && !this.model && !summarizationSettings.model) {
+		if (wantsGeneratedSummary && !this.model && !summarizationSettings.model) {
 			throw new Error("No model available for summarization");
 		}
 
-		// Collect entries to summarize (from old leaf to the common ancestor with the new leaf). A selected
-		// user or custom message leaves the context too, so it is summarized with the rest of the branch.
-		const { entries: entriesToSummarize, commonAncestorId } = collectEntriesForBranchSummary(
-			this.sessionManager,
-			oldLeafId,
-			newLeafId,
-		);
+		// Summarize up to the new leaf, including a selected user or custom message that leaves
+		// the context. A caller-supplied root summary never uses the old branch as input.
+		const { entries: entriesToSummarize, commonAncestorId } =
+			targetId === null
+				? { entries: [], commonAncestorId: null }
+				: collectEntriesForBranchSummary(this.sessionManager, oldLeafId, newLeafId);
 
 		// Prepare event data - mutable so extensions can override
 		let customInstructions = options.customInstructions;
@@ -5472,7 +5472,7 @@ export class AgentSession {
 			oldLeafId,
 			commonAncestorId,
 			entriesToSummarize,
-			userWantsSummary: options.summarize ?? false,
+			userWantsSummary: wantsGeneratedSummary,
 			customInstructions,
 			replaceInstructions,
 			label,
@@ -5483,8 +5483,8 @@ export class AgentSession {
 		this._branchSummaryAbortController = abortController;
 
 		try {
-			let extensionSummary: { summary: string; details?: unknown; usage?: Usage } | undefined;
-			let fromExtension = false;
+			let extensionSummary: { summary: string; details?: unknown; usage?: Usage } | undefined =
+				rootSummary === undefined ? undefined : { summary: rootSummary };
 
 			// Emit session_before_tree event
 			if (this._extensionRunner.hasHandlers("session_before_tree")) {
@@ -5498,9 +5498,8 @@ export class AgentSession {
 					return { cancelled: true };
 				}
 
-				if (result?.summary && options.summarize) {
+				if (result?.summary && wantsGeneratedSummary) {
 					extensionSummary = result.summary;
-					fromExtension = true;
 				}
 
 				// Allow extensions to override instructions and label
@@ -5519,7 +5518,7 @@ export class AgentSession {
 			let summaryText: string | undefined;
 			let summaryDetails: unknown;
 			let summaryUsage: Usage | undefined;
-			if (options.summarize && entriesToSummarize.length > 0 && !extensionSummary) {
+			if (wantsGeneratedSummary && entriesToSummarize.length > 0 && !extensionSummary) {
 				const signal = abortController.signal;
 				const branchSummarySettings = this.settingsManager.getBranchSummarySettings();
 				const result = await generateBranchSummary(entriesToSummarize, {
@@ -5551,6 +5550,10 @@ export class AgentSession {
 				summaryUsage = extensionSummary.usage;
 			}
 
+			if (abortController.signal.aborted) {
+				return { cancelled: true, aborted: true };
+			}
+
 			// Switch leaf (with or without summary)
 			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			let summaryEntry: BranchSummaryEntry | undefined;
@@ -5560,7 +5563,7 @@ export class AgentSession {
 					newLeafId,
 					summaryText,
 					summaryDetails,
-					fromExtension,
+					extensionSummary !== undefined,
 					summaryUsage,
 				);
 				summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;
@@ -5578,7 +5581,7 @@ export class AgentSession {
 			}
 
 			// Attach label to target entry when not summarizing (no summary entry to label)
-			if (label && !summaryText) {
+			if (label && targetId !== null && !summaryText) {
 				this.sessionManager.appendLabelChange(targetId, label);
 			}
 
@@ -5593,10 +5596,8 @@ export class AgentSession {
 				newLeafId: this.sessionManager.getLeafId(),
 				oldLeafId,
 				summaryEntry,
-				fromExtension: summaryText ? fromExtension : undefined,
+				fromExtension: summaryEntry?.fromHook,
 			});
-
-			// Emit to custom tools
 
 			return { editorText, cancelled: false, summaryEntry };
 		} finally {

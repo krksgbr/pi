@@ -246,10 +246,7 @@ export type ForkHandler = (
 	options?: { position?: "before" | "at"; withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 ) => Promise<{ cancelled: boolean }>;
 
-export type NavigateTreeHandler = (
-	targetId: string,
-	options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string },
-) => Promise<{ cancelled: boolean }>;
+export type NavigateTreeHandler = ExtensionCommandContext["navigateTree"];
 
 export type SwitchSessionHandler = (
 	sessionPath: string,

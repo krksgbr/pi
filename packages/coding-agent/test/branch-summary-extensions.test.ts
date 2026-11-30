@@ -12,6 +12,55 @@ describe("Branch summary extensions", () => {
 		}
 	});
 
+	it("seeds a new root with caller-supplied context without invoking the summarizer", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session, sessionManager: manager } = harness;
+		manager.appendMessage(userMsg("old prompt"));
+		const oldLeaf = manager.appendMessage(assistantMsg("old reply"));
+		const rootSummary = "\nExact handoff text.\n";
+
+		const result = await session.navigateTree({ rootSummary });
+
+		expect(result).toMatchObject({
+			cancelled: false,
+			summaryEntry: { type: "branch_summary", parentId: null, fromId: oldLeaf, summary: rootSummary },
+		});
+		expect(result.editorText).toBeUndefined();
+		expect(session.messages).toEqual([expect.objectContaining({ role: "branchSummary", summary: rootSummary })]);
+		await session.navigateTree(oldLeaf);
+		expect(session.messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+	});
+
+	it("does not write a root branch when abort signals a pending tree hook", async () => {
+		const entered = Promise.withResolvers<AbortSignal>();
+		const resume = Promise.withResolvers<void>();
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_tree", async ({ signal }) => {
+						entered.resolve(signal);
+						await resume.promise;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const { session, sessionManager: manager } = harness;
+		manager.appendMessage(userMsg("old prompt"));
+		const oldLeaf = manager.appendMessage(assistantMsg("old reply"));
+
+		const pending = session.navigateTree({ rootSummary: "Must not persist" });
+		const signal = await entered.promise;
+		session.abortBranchSummary();
+		resume.resolve();
+
+		await expect(pending).resolves.toMatchObject({ cancelled: true, aborted: true });
+		expect(signal.aborted).toBe(true);
+		expect(manager.getLeafId()).toBe(oldLeaf);
+		expect(manager.getTree()).toHaveLength(1);
+	});
+
 	it("persists extension-provided summary usage in session totals", async () => {
 		const usage: Usage = {
 			input: 10,
