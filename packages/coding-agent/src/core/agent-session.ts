@@ -598,6 +598,7 @@ export class AgentSession {
 	private _abortDuringBeforeSettle = false;
 	private _isEmittingAgentSettled = false;
 	private readonly _deferredSettledActions: Array<() => Promise<void>> = [];
+	private _settledActionDrainDepth = 0;
 
 	private _resourceLoader: ResourceLoader;
 	private _customTools: ToolDefinition[];
@@ -1815,7 +1816,7 @@ export class AgentSession {
 	}
 
 	private _resolveIdleWaitIfIdle(): void {
-		if (!this.isIdle || this.isInputPending || !this._resolveIdleWait) {
+		if (!this.isIdle || this.isInputPending || this._settledActionDrainDepth > 0 || !this._resolveIdleWait) {
 			return;
 		}
 		const resolve = this._resolveIdleWait;
@@ -1842,15 +1843,19 @@ export class AgentSession {
 		}
 
 		const deferred = this._deferredSettledActions.splice(0);
-		if (deferred.length > 0) {
-			try {
-				for (const action of deferred) await action();
-			} finally {
-				this._resolveIdleWaitIfIdle();
-			}
+		if (deferred.length === 0) {
+			this._resolveIdleWaitIfIdle();
 			return;
 		}
-		this._resolveIdleWaitIfIdle();
+		// A run started by one action can settle before the remaining actions are started.
+		// Keep the waiters with the drain that owns those actions, not the nested run.
+		this._settledActionDrainDepth++;
+		try {
+			for (const action of deferred) await action();
+		} finally {
+			this._settledActionDrainDepth--;
+			this._resolveIdleWaitIfIdle();
+		}
 	}
 
 	/** Internal handler for agent events - shared by subscribe and reconnect */
@@ -2762,73 +2767,90 @@ export class AgentSession {
 	 * Start a run from a user or custom message. The session counts as busy from here on, so
 	 * messages sent while before_agent_start handlers run are queued into this run instead of
 	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
-	 * @param onStarted Called once the run's messages are prepared, before the first request.
+	 * Admission and `onStarted` signal that preparation finished; the returned promise covers
+	 * execution and settlement. Submitted custom messages report execution failures before idle is released.
 	 */
 	private async _startRun(
 		trigger: BeforeAgentStartTrigger,
-		onStarted?: () => void,
-		admission?: InputAdmission,
+		options: {
+			admission?: InputAdmission;
+			onStarted?: () => void;
+			reportFailure?: (error: unknown) => void;
+		} = {},
 	): Promise<void> {
+		const { admission, onStarted, reportFailure } = options;
 		this.cancelScheduledFailedTurnRecovery();
 		this._isAgentRunActive = true;
 		this._agentRunAbortController = new AbortController();
 		let messages: AgentMessage[];
 		try {
-			messages = await this._prepareRun(trigger, admission);
-			if (admission) this._assertInputAdmission(admission);
-		} catch (error) {
-			this._isAgentRunActive = false;
-			this._agentRunAbortController = undefined;
-			this._flushPendingBashMessages();
-			this._flushPendingCustomMessages();
-			this._resolveIdleWaitIfIdle();
-			throw error;
-		}
-		// Messages held while the run was starting go before its starting messages, as they would
-		// have while idle. No run exists yet, so they cannot split a tool call from its result.
-		this._flushPendingBashMessages();
-		this._flushPendingCustomMessages();
-		if (admission) this._endInputAdmission(admission, { outcome: "admitted" });
-		onStarted?.();
+			try {
+				messages = await this._prepareRun(trigger, admission);
+				if (admission) this._assertInputAdmission(admission);
+			} finally {
+				// Put held messages before the starting messages, so they cannot split tool calls from results.
+				this._flushPendingBashMessages();
+				this._flushPendingCustomMessages();
+			}
+			if (admission) this._endInputAdmission(admission, { outcome: "admitted" });
+			onStarted?.();
 
-		// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
-		this._failedResponse = undefined;
-		this._recordSelection();
-		// The run records the loadout in the transcript; restored tools that did not register by now
-		// are dropped, so a tool that never registers does not stay pending.
-		this._pendingToolNames.clear();
+			// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
+			this._failedResponse = undefined;
+			this._recordSelection();
+			// Unregistered tools from a restored loadout are dropped when recording the new run.
+			this._pendingToolNames.clear();
+		} catch (error) {
+			try {
+				if (!reportFailure) throw error;
+				reportFailure(error);
+			} finally {
+				this._isAgentRunActive = false;
+				this._agentRunAbortController = undefined;
+				this._resolveIdleWaitIfIdle();
+			}
+			return;
+		}
+
 		await this._runAgentLoop(async () => {
 			await this.agent.prompt(messages);
 			return true;
-		});
+		}, reportFailure);
 	}
 
-	private async _runAgentLoop(start: () => Promise<boolean>): Promise<void> {
+	private async _runAgentLoop(start: () => Promise<boolean>, reportFailure?: (error: unknown) => void): Promise<void> {
 		let runError: unknown;
 		try {
-			if (!(await start())) return;
-			while (true) {
-				const decision = await this._handlePostAgentRun();
-				if (decision === "terminate" || this._agentRunAbortRequested) break;
-				if (decision === "ordinary" && (await this._runBeforeSettleBoundary()) !== "continue") break;
-				if (this._agentRunAbortRequested) break;
-				await this.agent.continue();
+			try {
+				if (!(await start())) return;
+				while (true) {
+					const decision = await this._handlePostAgentRun();
+					if (decision === "terminate" || this._agentRunAbortRequested) break;
+					if (decision === "ordinary" && (await this._runBeforeSettleBoundary()) !== "continue") break;
+					if (this._agentRunAbortRequested) break;
+					await this.agent.continue();
+				}
+			} catch (error) {
+				runError = error;
+				throw error;
+			} finally {
+				try {
+					await this._finalizeUnfinishedContextTransition(runError);
+				} finally {
+					if (this._agentRunAbortRequested) this._finishCancelledRetry();
+					this._failedResponse = undefined;
+					this._recoveringFailedTurn = false;
+					this._runSystemPromptOptions = undefined;
+					this._flushPendingBashMessages();
+					this._flushPendingCustomMessages();
+				}
 			}
 		} catch (error) {
-			runError = error;
-			throw error;
+			if (!reportFailure) throw error;
+			// Publish failures of admitted runs before releasing idle waiters.
+			reportFailure(error);
 		} finally {
-			try {
-				await this._finalizeUnfinishedContextTransition(runError);
-			} finally {
-				if (this._agentRunAbortRequested) this._finishCancelledRetry();
-				this._failedResponse = undefined;
-				this._recoveringFailedTurn = false;
-				this._runSystemPromptOptions = undefined;
-				this._flushPendingBashMessages();
-				this._flushPendingCustomMessages();
-				await this._emitAgentSettled();
-			}
+			await this._emitAgentSettled();
 		}
 	}
 
@@ -3275,7 +3297,7 @@ export class AgentSession {
 			} finally {
 				this._promptPreflightCount--;
 			}
-			if (trigger) await this._startRun(trigger, () => preflightResult?.("started"), admission);
+			if (trigger) await this._startRun(trigger, { admission, onStarted: () => preflightResult?.("started") });
 			else if (admission) this._endInputAdmission(admission, { outcome: "handled" });
 		} catch (error) {
 			if (admission)
@@ -3598,7 +3620,7 @@ export class AgentSession {
 				assertAvailable();
 				if (!this._shouldDeferCustomSubmission() && this.model === model) break;
 			}
-			void this._routeCustomMessage(message, options)?.catch(reportFailure);
+			void this._routeCustomMessage(message, options, reportFailure)?.catch(reportFailure);
 		};
 		await admit();
 	}
@@ -3637,6 +3659,7 @@ export class AgentSession {
 	private _routeCustomMessage<T>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+		reportFailure?: (error: unknown) => void,
 	): Promise<void> | undefined {
 		if (options?.triggerTurn && options.deliverAs !== "nextTurn" && (this.isInputPending || this._inputClosed)) {
 			throw new Error("Cannot trigger a custom-message run while input admission is pending or closed.");
@@ -3660,10 +3683,17 @@ export class AgentSession {
 			}
 		} else if (options?.triggerTurn) {
 			if (this._isEmittingAgentSettled) {
-				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
+				this._deferredSettledActions.push(async () => {
+					try {
+						await this._routeCustomMessage(message, options, reportFailure);
+					} catch (error) {
+						if (!reportFailure) throw error;
+						reportFailure(error);
+					}
+				});
 				return;
 			}
-			return this._startRun({ messageType: "custom", message: appMessage });
+			return this._startRun({ messageType: "custom", message: appMessage }, { reportFailure });
 		} else if (this.isStreaming) {
 			// Appending now would put the message between an assistant tool call and its
 			// result, which providers that validate message order reject on replay. Defer

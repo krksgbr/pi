@@ -416,6 +416,102 @@ describe("AgentSession submission acceptance", () => {
 		expect(accepted).toBe(true);
 	});
 
+	it("waits for all settlement-deferred submissions and reports their failures separately from the prompt", async () => {
+		let shouldSubmit = true;
+		const { harness, releaseToolExecution, waitForToolStart } = await createGatedHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_settled", async () => {
+						if (!shouldSubmit) return;
+						shouldSubmit = false;
+						for (const content of ["first follow-up", "second follow-up"]) {
+							await pi.submitMessage(
+								{ customType: "settled-submission", content, display: false },
+								{ triggerTurn: true },
+							);
+						}
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("original reply"),
+			fauxAssistantMessage("first follow-up reply"),
+		]);
+		const secondStarted = createDeferred();
+		const rejectSecond = createDeferred();
+		const prompt = harness.session.agent.prompt.bind(harness.session.agent);
+		vi.spyOn(harness.session.agent, "prompt")
+			.mockImplementationOnce(prompt)
+			.mockImplementationOnce(prompt)
+			.mockImplementationOnce(async () => {
+				secondStarted.resolve();
+				await rejectSecond.promise;
+				throw new Error("failed second follow-up");
+			});
+		const failures: string[] = [];
+		harness.session.extensionRunner.onError((error) => failures.push(`${error.event}: ${error.error}`));
+
+		const execution = harness.session.prompt("start");
+		await waitForToolStart;
+		const failuresAtIdle = harness.session.waitForIdle().then(() => [...failures]);
+		try {
+			releaseToolExecution();
+			await Promise.race([secondStarted.promise, execution]);
+		} finally {
+			rejectSecond.resolve();
+			await execution;
+		}
+
+		expect(await failuresAtIdle).toEqual(["submit_message_execution: failed second follow-up"]);
+		expect(getAssistantTexts(harness).filter(Boolean)).toEqual(["original reply", "first follow-up reply"]);
+	});
+
+	it.each(["preparing", "finishing"] as const)("releases idle after a persistence failure while %s", async (phase) => {
+		const entered = createDeferred();
+		const release = createDeferred();
+		const holdRun = async () => {
+			entered.resolve();
+			await release.promise;
+		};
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					if (phase === "preparing") pi.on("before_agent_start", holdRun);
+				},
+			],
+		});
+		harnesses.push(harness);
+		if (phase === "finishing") vi.spyOn(harness.session.agent, "prompt").mockImplementationOnce(holdRun);
+		vi.spyOn(harness.sessionManager, "appendCustomMessageEntry").mockImplementationOnce(() => {
+			throw new Error("failed to persist a custom message");
+		});
+		const failures: string[] = [];
+		harness.session.extensionRunner.onError((error) => failures.push(`${error.event}: ${error.error}`));
+
+		const receipt = harness.session.submitCustomMessage(
+			{ customType: "trigger", content: "start", display: false },
+			{ triggerTurn: true },
+		);
+		let failuresAtIdle: Promise<string[]>;
+		try {
+			await receipt;
+			await entered.promise;
+			await harness.session.sendCustomMessage(
+				{ customType: "context", content: "append this", display: false },
+				{ triggerTurn: false },
+			);
+			failuresAtIdle = harness.session.waitForIdle().then(() => [...failures]);
+		} finally {
+			release.resolve();
+		}
+
+		expect(await failuresAtIdle).toEqual(["submit_message_execution: failed to persist a custom message"]);
+		expect(harness.session.isIdle).toBe(true);
+	});
+
 	it("exposes ExtensionAPI.submitMessage through a real extension factory and accepts before the run completes", async () => {
 		let extensionApi: ExtensionAPI | undefined;
 		const { harness, releaseToolExecution, waitForToolStart } = await createGatedHarness({
