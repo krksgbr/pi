@@ -1817,8 +1817,12 @@ export class AgentSession {
 		return this._idleWaitPromise;
 	}
 
+	private _canResolveIdleWait(): boolean {
+		return this.isIdle && !this.isInputPending && this._settledActionDrainDepth === 0;
+	}
+
 	private _resolveIdleWaitIfIdle(): void {
-		if (!this.isIdle || this.isInputPending || this._settledActionDrainDepth > 0 || !this._resolveIdleWait) {
+		if (!this._canResolveIdleWait() || !this._resolveIdleWait) {
 			return;
 		}
 		const resolve = this._resolveIdleWait;
@@ -1830,32 +1834,29 @@ export class AgentSession {
 	private async _emitAgentSettled(): Promise<void> {
 		this._cacheWarmer?.onAgentSettled();
 		this._isAgentRunActive = false;
-		this._isEmittingAgentSettled = true;
 		try {
-			const aborted = this._agentRunAbortRequested;
-			await this._extensionRunner.emit({
-				type: "agent_settled",
-				aborted,
-				...(this._scheduledFailedTurnRecovery && { recoveryScheduled: true as const }),
-			});
-			this._emit({ type: "agent_settled", aborted: this._agentRunAbortRequested });
-		} finally {
-			this._isEmittingAgentSettled = false;
-			this._agentRunAbortController = undefined;
-		}
+			this._isEmittingAgentSettled = true;
+			try {
+				const aborted = this._agentRunAbortRequested;
+				await this._extensionRunner.emit({
+					type: "agent_settled",
+					aborted,
+					...(this._scheduledFailedTurnRecovery && { recoveryScheduled: true as const }),
+				});
+				this._emit({ type: "agent_settled", aborted: this._agentRunAbortRequested });
+			} finally {
+				this._isEmittingAgentSettled = false;
+				this._agentRunAbortController = undefined;
+			}
 
-		const deferred = this._deferredSettledActions.splice(0);
-		if (deferred.length === 0) {
-			this._resolveIdleWaitIfIdle();
-			return;
-		}
-		// A run started by one action can settle before the remaining actions are started.
-		// Keep the waiters with the drain that owns those actions, not the nested run.
-		this._settledActionDrainDepth++;
-		try {
-			for (const action of deferred) await action();
+			// An action may run and settle another turn before the rest of the batch starts.
+			this._settledActionDrainDepth++;
+			try {
+				for (const action of this._deferredSettledActions.splice(0)) await action();
+			} finally {
+				this._settledActionDrainDepth--;
+			}
 		} finally {
-			this._settledActionDrainDepth--;
 			this._resolveIdleWaitIfIdle();
 		}
 	}
@@ -2273,7 +2274,11 @@ export class AgentSession {
 		return this.runSignal?.aborted ?? false;
 	}
 
-	/** Whether the session has no active agent run, transition, compaction, branch summary, retry, or queued continuation. */
+	/**
+	 * Whether no agent run, context transition, or compaction is active. Settlement handlers
+	 * can see `true` and use the idle window to compact or queue another turn. Use
+	 * {@link waitForSettled} from outside settlement to wait for those handlers and their work.
+	 */
 	get isIdle(): boolean {
 		return (
 			!this._isAgentRunActive && !isActiveContextTransitionState(this._contextTransitionState) && !this.isCompacting
@@ -3835,6 +3840,18 @@ export class AgentSession {
 			return;
 		}
 		await this._getIdleWaitPromise();
+	}
+
+	/**
+	 * Join active work and `agent_settled` handlers, including the turns they queue. A handler
+	 * can see the session become idle after compaction finishes but before it queues the next turn.
+	 * Use this before tearing down the session, never from a handler that it must join.
+	 * It does not join work deferred outside the handler, such as a detached timer.
+	 */
+	async waitForSettled(): Promise<void> {
+		while (!this._canResolveIdleWait() || this._isEmittingAgentSettled) {
+			await this._getIdleWaitPromise();
+		}
 	}
 
 	// =========================================================================

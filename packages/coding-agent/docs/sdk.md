@@ -69,6 +69,8 @@ A steering message enters after the current assistant turn and its tool calls. A
 
 `abort()` stops the active operation and waits for the session to become idle. `waitForIdle()` waits without aborting it.
 
+Use `waitForSettled()` before disposing an SDK-owned session with a run in progress or still settling. The session can report idle after compaction finishes but before an `agent_settled` handler queues another turn. `waitForSettled()` joins that handler and the turns it queues before returning. Call it from the host, not from a handler it waits for. Detached callbacks and message submissions waiting to start are not part of this wait.
+
 `submitCustomMessage(message, options?)` accepts the same custom-message payload and delivery options as `sendCustomMessage()`, but resolves on admission without waiting for model execution. During standalone compaction or while an idle prompt is being prepared, Pi accepts triggering messages into an in-memory queue. It routes them once compaction and prompt preparation have released input, using the requested delivery mode if a run is active. An idle wakeup still validates model and auth, which can happen after acceptance for a queued message. Failures after acceptance use normal session events. The queue does not survive session disposal.
 
 ## Subscribing to events
