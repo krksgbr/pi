@@ -31,4 +31,18 @@ describe("ChatLog", () => {
 	it("keeps the gap after any other visible block", () => {
 		expect(paint([row("a"), new Text("prose", 0, 0), row("b")])).toEqual(["", "a", "prose", "", "b"]);
 	});
+
+	it("separates a multi-line tool row from the rows around it", () => {
+		expect(paint([row("a"), row("block\nbody"), row("b"), row("c")])).toEqual([
+			"",
+			"a",
+			"",
+			"block",
+			"body",
+			"",
+			"b",
+			"c",
+		]);
+		expect(paint([row("one\nbody"), row("two\nbody")])).toEqual(["", "one", "body", "", "two", "body"]);
+	});
 });

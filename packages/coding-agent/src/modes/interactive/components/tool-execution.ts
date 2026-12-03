@@ -36,6 +36,7 @@ export class ToolExecutionComponent extends Container {
 	private selfRenderHeight = 0;
 	/** Rows above a self-framed row's content: its blank leading line, unless {@link setStacked} removed it. */
 	private selfRenderGap = 1;
+	/** The row above is a one-line tool row (see {@link isLine}); set by the chat log before each draw. */
 	private stacked = false;
 	private callRendererComponent?: Component;
 	private resultRendererComponent?: Component;
@@ -120,8 +121,17 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	/**
-	 * Drop the blank line a self-framed row opens with, so it sits directly under the row above. Set by the chat log
-	 * right before each draw (`ChatLog`).
+	 * Whether the last draw was a self-framed row of exactly one line, such as `$ ls`. Lines stack under each other like
+	 * a list; a taller row, such as a script with nested calls or a message it sends, is a block: it keeps its leading
+	 * blank line, and the next tool row keeps its own.
+	 */
+	isLine(): boolean {
+		return this.isSelfFramed() && this.selfRenderHeight === 1 && this.imageComponents.length === 0;
+	}
+
+	/**
+	 * Tell the row whether it follows a one-line tool row. A line under a line drops the blank line a self-framed row
+	 * opens with, so the two sit together; a block keeps it. Set by the chat log right before each draw (`ChatLog`).
 	 */
 	setStacked(stacked: boolean): void {
 		this.stacked = stacked;
@@ -258,7 +268,7 @@ export class ToolExecutionComponent extends Container {
 		if (this.isSelfFramed()) {
 			const contentLines = this.selfRenderContainer.render(width);
 			this.selfRenderHeight = contentLines.length;
-			this.selfRenderGap = this.stacked ? 0 : 1;
+			this.selfRenderGap = this.stacked && contentLines.length === 1 && this.imageComponents.length === 0 ? 0 : 1;
 			if (contentLines.length === 0 && this.imageComponents.length === 0) {
 				return [];
 			}
