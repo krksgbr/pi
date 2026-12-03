@@ -63,7 +63,7 @@ After a runtime replacement, subscriptions belong to the old `AgentSession` and 
 
 `prompt()` handles extension commands and expands file-based prompt templates before ordinary user messages enter the agent. For an accepted agent run, it resolves after the run finishes, including automatic retries.
 
-A prompt sent while the session is already streaming must specify whether it should steer the current run or follow it. Calling `prompt()` without that choice rejects rather than guessing. This also applies to prompts sent while the session is idle: if another prompt starts a run while this one runs its `input` handlers or auth checks, for example two `prompt()` calls in the same tick, it is queued into that run or rejected the same way.
+While Pi prepares a prompt sent to an idle session, that prompt reserves input through its input hooks and any compaction they request. Another ordinary `prompt()` submission rejects during this period, even with `streamingBehavior`. Use `session.subscribe()` to observe `input_admission_end`: it signals that Pi released the reservation, not that the prompt succeeded or the session is idle. If a run is active when you retry, specify `streamingBehavior: "steer"` or `"followUp"`. Pi checks the current run again after input preparation before it starts a run or queues the prompt.
 
 A steering message enters after the current assistant turn and its tool calls. A follow-up enters after the current run finishes its pending work. `steer()` and `followUp()` expose those behaviors directly and return `"queued"` if the input was queued (including after an extension transformed it), or `"handled"` if an extension consumed it.
 

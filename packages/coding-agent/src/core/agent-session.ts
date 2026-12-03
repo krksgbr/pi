@@ -3250,8 +3250,8 @@ export class AgentSession {
 	 * Send a prompt to the agent.
 	 * - Handles extension commands (registered via pi.registerCommand) immediately, even during streaming
 	 * - Expands file-based prompt templates by default
-	 * - During streaming, queues via steer() or followUp() based on streamingBehavior option,
-	 *   also when another prompt starts a run while this one is being prepared
+	 * - While a run is active, queues via steer() or followUp() based on streamingBehavior
+	 * - While an idle prompt is being prepared, rejects another prompt until input_admission_end
 	 * - Validates model and API key before sending (when not streaming)
 	 * @throws Error if streaming and no streamingBehavior specified
 	 * @throws Error if no model selected or no API key available (when not streaming)
@@ -3274,8 +3274,64 @@ export class AgentSession {
 			}
 		}
 
+		this._assertPromptAvailable();
+
+		this.cancelScheduledFailedTurnRecovery();
+		const admission = this.isStreaming
+			? undefined
+			: this._beginInputAdmission(text, options?.images, options?.source ?? "interactive");
+		try {
+			// Reserve the context through input hooks and auth checks so tree navigation
+			// cannot start meanwhile (#9154).
+			this._promptPreflightCount++;
+			let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
+			try {
+				prepared = await this._preparePrompt(text, options, admission);
+				if (prepared) {
+					if (!admission && this.isStreaming) {
+						this._assertPromptAvailable();
+						await this._queuePrompt(prepared.text, prepared.images, options);
+						return;
+					}
+					await this._validateModelAuth();
+				}
+			} finally {
+				this._promptPreflightCount--;
+			}
+			if (!prepared) {
+				if (admission) this._endInputAdmission(admission, { outcome: "handled" });
+				return;
+			}
+			if (admission) {
+				this._assertInputAdmission(admission);
+			} else {
+				// The original run could have ended during input hooks and another run could
+				// have started during auth. Route against the current owner before starting.
+				this._assertPromptAvailable();
+				if (this.isStreaming) {
+					await this._queuePrompt(prepared.text, prepared.images, options);
+					return;
+				}
+			}
+			await this._startRun(
+				{ messageType: "user", prompt: prepared.text, images: prepared.images },
+				{ admission, onStarted: () => preflightResult?.("started") },
+			);
+		} catch (error) {
+			if (admission)
+				this._endInputAdmission(admission, {
+					outcome: error instanceof InputCancelledError ? "cancelled" : "failed",
+					errorMessage: error instanceof Error ? error.message : String(error),
+				});
+			throw error;
+		}
+	}
+
+	private _assertPromptAvailable(): void {
 		this._extensionRunner.assertActive();
 		if (this._inputClosed) throw new Error("Input is closed because this session is shutting down");
+		if (this._isEmittingAgentSettled)
+			throw new Error("The previous run is still settling. Wait for waitForSettled() before retrying the prompt.");
 		if (this.isInputPending)
 			throw new Error(
 				"An idle input admission is pending. Wait for input_admission_end before submitting another prompt.",
@@ -3289,42 +3345,14 @@ export class AgentSession {
 				"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
 			);
 		}
-
-		this.cancelScheduledFailedTurnRecovery();
-		const admission = this.isStreaming
-			? undefined
-			: this._beginInputAdmission(text, options?.images, options?.source ?? "interactive");
-		try {
-			// Reserve the context through input hooks and auth checks so tree navigation
-			// cannot start meanwhile (#9154). _startRun marks the run active synchronously.
-			this._promptPreflightCount++;
-			let trigger: BeforeAgentStartTrigger | undefined;
-			try {
-				trigger = await this._preparePrompt(text, options, admission);
-			} finally {
-				this._promptPreflightCount--;
-			}
-			if (trigger) await this._startRun(trigger, { admission, onStarted: () => preflightResult?.("started") });
-			else if (admission) this._endInputAdmission(admission, { outcome: "handled" });
-		} catch (error) {
-			if (admission)
-				this._endInputAdmission(admission, {
-					outcome: error instanceof InputCancelledError ? "cancelled" : "failed",
-					errorMessage: error instanceof Error ? error.message : String(error),
-				});
-			throw error;
-		}
 	}
 
-	/**
-	 * Run input hooks, expand templates, queue while streaming, and validate model and auth.
-	 * Returns the run trigger, or undefined when the prompt was handled or queued.
-	 */
+	/** Run input hooks and expand skills and templates unless an input handler consumed the prompt. */
 	private async _preparePrompt(
 		text: string,
 		options?: PromptOptions,
 		admission?: InputAdmission,
-	): Promise<BeforeAgentStartTrigger | undefined> {
+	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
 		const processedInput = await this._runInputHandlers(
@@ -3343,20 +3371,22 @@ export class AgentSession {
 			expandedText = this._expandSkillCommand(expandedText);
 			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 		}
-		if (!admission && this.isStreaming) {
-			if (!options?.streamingBehavior) {
-				throw new Error(
-					"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-				);
-			}
-			if (options.streamingBehavior === "followUp") await this._queueFollowUp(expandedText, processedInput.images);
-			else await this._queueSteer(expandedText, processedInput.images);
-			preflightResult?.("queued");
-			return undefined;
+		return { text: expandedText, images: processedInput.images };
+	}
+
+	private async _queuePrompt(
+		text: string,
+		images: ImageContent[] | undefined,
+		options: PromptOptions | undefined,
+	): Promise<void> {
+		if (!options?.streamingBehavior) {
+			throw new Error(
+				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+			);
 		}
-		await this._validateModelAuth();
-		if (admission) this._assertInputAdmission(admission);
-		return { messageType: "user", prompt: expandedText, images: processedInput.images };
+		if (options.streamingBehavior === "followUp") await this._queueFollowUp(text, images);
+		else await this._queueSteer(text, images);
+		options.preflightResult?.("queued");
 	}
 
 	/**

@@ -153,12 +153,15 @@ describe("issue #9154: prompt during tree navigation", () => {
 	);
 
 	it("keeps navigation blocked when another prompt finishes preflight first", async () => {
+		const responseStarted = deferred();
+		const releaseResponse = deferred();
 		const started = deferred();
 		const released = deferred();
 		const harness = await createHarness({
 			extensionFactories: [
 				(pi) => {
 					pi.on("input", async (event) => {
+						if (event.text === "start a run") return;
 						if (event.text === "waiting prompt") {
 							started.resolve();
 							await released.promise;
@@ -170,16 +173,28 @@ describe("issue #9154: prompt during tree navigation", () => {
 		});
 		harnesses.push(harness);
 		const targetId = seedHistory(harness);
+		harness.setResponses([
+			async () => {
+				responseStarted.resolve();
+				await releaseResponse.promise;
+				return fauxAssistantMessage("done");
+			},
+		]);
+		const original = harness.session.prompt("start a run");
+		await responseStarted.promise;
 		const waiting = harness.session.prompt("waiting prompt");
 		await started.promise;
 		try {
 			await harness.session.prompt("handled immediately");
+			releaseResponse.resolve();
+			await original;
 			await expect(harness.session.navigateTree(targetId)).rejects.toThrow(
 				"Wait for the current response to finish before navigating the session tree.",
 			);
 		} finally {
+			releaseResponse.resolve();
 			released.resolve();
-			await waiting;
+			await Promise.all([original, waiting]);
 		}
 		await expect(harness.session.navigateTree(targetId)).resolves.toMatchObject({ cancelled: false });
 	});

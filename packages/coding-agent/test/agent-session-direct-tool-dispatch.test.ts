@@ -91,7 +91,7 @@ describe("AgentSession direct tool dispatch", () => {
 		const { session } = await createAgentSession({
 			cwd: tempDir,
 			agentDir,
-			model: getModel("anthropic", "claude-sonnet-4-5")!,
+			model: getModel("anthropic", "claude-sonnet-5-5")!,
 			settingsManager,
 			sessionManager: SessionManager.inMemory(),
 			resourceLoader,

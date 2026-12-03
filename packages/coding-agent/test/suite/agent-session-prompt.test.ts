@@ -500,100 +500,149 @@ describe("AgentSession prompt characterization", () => {
 		await promptPromise;
 	});
 
-	// Issue #12186: two prompts reaching an idle session in the same tick both started a run.
-	describe("concurrent prompts on an idle session", () => {
-		it("queues the second prompt into the run the first one started", async () => {
-			const harness = await createHarness();
-			harnesses.push(harness);
-			harness.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
-			let agentStarts = 0;
-			harness.session.subscribe((event) => {
-				if (event.type === "agent_start") agentStarts++;
-			});
-			const verdicts: string[] = [];
-
-			await Promise.all([
-				harness.session.prompt("first", {
-					streamingBehavior: "followUp",
-					preflightResult: (verdict) => verdicts.push(verdict),
-				}),
-				harness.session.prompt("second", {
-					streamingBehavior: "followUp",
-					preflightResult: (verdict) => verdicts.push(verdict),
-				}),
-			]);
-
-			expect(verdicts.sort()).toEqual(["queued", "started"]);
-			expect(agentStarts).toBe(1);
-			expect(
-				harness.session.messages
-					.filter((message) => message.role === "user" || message.role === "assistant")
-					.map(getMessageText),
-			).toEqual(["first", "one", "second", "two"]);
-			expect(harness.getPendingResponseCount()).toBe(0);
-		});
-
-		it("queues prompts released together from async input handlers", async () => {
-			let releaseInput = () => {};
-			const inputReleased = new Promise<void>((resolve) => {
-				releaseInput = resolve;
-			});
-			let heldInputs = 0;
-			let markBothHeld = () => {};
-			const bothHeld = new Promise<void>((resolve) => {
-				markBothHeld = resolve;
-			});
-			const harness = await createHarness({
-				extensionFactories: [
-					(pi) => {
-						pi.on("input", async () => {
-							if (++heldInputs === 2) markBothHeld();
-							await inputReleased;
-						});
-					},
-				],
-			});
-			harnesses.push(harness);
-			harness.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
-			const verdicts: string[] = [];
-
-			const prompts = Promise.all([
-				harness.session.prompt("first", {
-					streamingBehavior: "followUp",
-					preflightResult: (verdict) => verdicts.push(verdict),
-				}),
-				harness.session.prompt("second", {
-					streamingBehavior: "followUp",
-					preflightResult: (verdict) => verdicts.push(verdict),
-				}),
-			]);
-			await bothHeld;
-			releaseInput();
-			await prompts;
-
-			expect(verdicts.sort()).toEqual(["queued", "started"]);
-			expect(harness.getPendingResponseCount()).toBe(0);
-		});
-
-		it("rejects the second prompt without a streamingBehavior and keeps the first run", async () => {
+	// Issue #12186: concurrent prompts must not both start a run.
+	it.each([undefined, "followUp"] as const)(
+		"rejects a second idle prompt with streamingBehavior=%s while the first owns input",
+		async (streamingBehavior) => {
 			const harness = await createHarness();
 			harnesses.push(harness);
 			harness.setResponses([fauxAssistantMessage("one")]);
 
-			const [first, second] = await Promise.allSettled([
-				harness.session.prompt("first"),
-				harness.session.prompt("second"),
-			]);
+			const first = harness.session.prompt("first");
+			await expect(harness.session.prompt("second", { streamingBehavior })).rejects.toThrow("admission is pending");
+			await first;
 
-			expect(first.status).toBe("fulfilled");
-			expect(second.status).toBe("rejected");
-			expect((second as PromiseRejectedResult).reason).toBeInstanceOf(Error);
-			expect(((second as PromiseRejectedResult).reason as Error).message).toBe(
-				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-			);
+			expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+			expect(harness.session.messages.filter((message) => message.role === "user").map(getMessageText)).toEqual([
+				"first",
+			]);
 			expect(harness.session.isIdle).toBe(true);
 			expect(harness.getPendingResponseCount()).toBe(0);
+		},
+	);
+
+	it("starts only one new run when two streaming prompts finish preflight after the original run ends", async () => {
+		const firstRequest = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const bothInputs = Promise.withResolvers<void>();
+		const releaseInputs = Promise.withResolvers<void>();
+		let heldInputs = 0;
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async (event) => {
+						if (event.text === "first") return;
+						if (++heldInputs === 2) bothInputs.resolve();
+						await releaseInputs.promise;
+					});
+				},
+			],
 		});
+		harnesses.push(harness);
+		harness.setResponses([
+			async () => {
+				firstRequest.resolve();
+				await releaseFirst.promise;
+				return fauxAssistantMessage("one");
+			},
+			fauxAssistantMessage("two"),
+			fauxAssistantMessage("three"),
+		]);
+		const first = harness.session.prompt("first");
+		await firstRequest.promise;
+		const verdicts: string[] = [];
+		const incoming = Promise.all(
+			["second", "third"].map((text) =>
+				harness.session.prompt(text, {
+					streamingBehavior: "followUp",
+					preflightResult: (verdict) => verdicts.push(verdict),
+				}),
+			),
+		);
+		await bothInputs.promise;
+		releaseFirst.resolve();
+		try {
+			await first;
+		} finally {
+			releaseInputs.resolve();
+			await incoming;
+		}
+
+		expect(verdicts.sort()).toEqual(["queued", "started"]);
+		expect(harness.eventsOfType("agent_start")).toHaveLength(2);
+		expect(harness.session.messages.filter((message) => message.role === "user").map(getMessageText)).toEqual([
+			"first",
+			"second",
+			"third",
+		]);
+		expect(harness.getPendingResponseCount()).toBe(0);
+	});
+
+	it("releases preflight before an input_admission_end subscriber navigates", async () => {
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", () => ({ action: "handled" }));
+				},
+			],
+		});
+		harnesses.push(harness);
+		let navigation: ReturnType<typeof harness.session.navigateTree> | undefined;
+		harness.session.subscribe((event) => {
+			if (event.type === "input_admission_end" && event.outcome === "handled") {
+				navigation = harness.session.navigateTree({ rootSummary: "new root" });
+			}
+		});
+
+		await harness.session.prompt("handled by extension");
+		await expect(navigation).resolves.toMatchObject({ cancelled: false });
+	});
+
+	it("does not start a run when a streaming prompt finishes preflight during settlement", async () => {
+		const firstRequest = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const inputEntered = Promise.withResolvers<void>();
+		const releaseInput = Promise.withResolvers<void>();
+		const settling = Promise.withResolvers<void>();
+		const releaseSettlement = Promise.withResolvers<void>();
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async (event) => {
+						if (event.text !== "second") return;
+						inputEntered.resolve();
+						await releaseInput.promise;
+					});
+					pi.on("agent_settled", async () => {
+						settling.resolve();
+						await releaseSettlement.promise;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			async () => {
+				firstRequest.resolve();
+				await releaseFirst.promise;
+				return fauxAssistantMessage("one");
+			},
+		]);
+
+		const first = harness.session.prompt("first");
+		await firstRequest.promise;
+		const second = harness.session.prompt("second", { streamingBehavior: "followUp" });
+		await inputEntered.promise;
+		releaseFirst.resolve();
+		await settling.promise;
+		releaseInput.resolve();
+		try {
+			await expect(second).rejects.toThrow("previous run is still settling");
+		} finally {
+			releaseSettlement.resolve();
+			await first;
+		}
+		expect(harness.eventsOfType("agent_start")).toHaveLength(1);
 	});
 
 	it("throws when prompted during manual compaction", async () => {

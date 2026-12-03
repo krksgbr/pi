@@ -174,7 +174,7 @@ Decision models (listed in Pi's API under the `classifier` model type) do not ch
 
 Chat models on a [llama.cpp router](llama-cpp.md#classification) are also listed under the `classifier` model type.
 
-Pi sends `nace` requests directly to [Nace.AI's System One API](https://console.nace.ai/docs/drex/api-reference/systemone) with `NACE_API_KEY`, not through OpenRouter or TypeSafe. `drex-latest` currently resolves to `drex-max-v1.1`; select a pinned model ID to avoid alias changes. In Context Decisions 5.2.0, set the key before starting Pi, then open **`/decisions` → Decision → Decision model** and select **Drex Latest · nace via Pi**.
+Pi sends `nace` requests directly to [Nace.AI's System One API](https://console.nace.ai/docs/drex/api-reference/systemone) with `NACE_API_KEY`, not through OpenRouter or TypeSafe. `drex-latest` currently resolves to `drex-max-v1.1`; select a pinned model ID to avoid alias changes. If you have the Context Decisions 5.2.0 extension installed, set the key before starting Pi, then open **`/decisions` → Decision → Decision model** and select **Drex Latest · nace via Pi**.
 
 OpenAI's Decisions API needs an API key. Sign in with ChatGPT credentials do not work with it, so `gpt-6-luna` is not listed as available while `openai` is logged in through `/login`, even when `OPENAI_API_KEY` is set; log out of `openai` to use the key. The API rejects inputs above 922K tokens, but requests that run longer than about five seconds, currently above roughly 600K input tokens, fail with a gateway timeout.
 

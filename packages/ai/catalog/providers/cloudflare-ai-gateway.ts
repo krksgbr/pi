@@ -6,7 +6,7 @@ import {
 import type { Model } from "../../src/types.ts";
 import { type ChatModel, defineProvider, mergeCompat, modelsDevModels } from "../define.ts";
 import { enableOpenAiGrammarTools, OPENAI_STANDARD_COSTS, withOpenAiLongContextPricing } from "../families/openai.ts";
-import { modelsDevChatModels } from "../sources/models-dev.ts";
+import { modelsDevModelsOfType } from "../sources/models-dev.ts";
 
 /** models.dev lists gateway models as `<upstream>/<id>`; route each upstream to its passthrough. */
 function routeGatewayModel(model: ChatModel): ChatModel | undefined {
@@ -62,7 +62,7 @@ export default defineProvider({
 		// gateway lists without tool support: that route is deliberately not mirrored back from
 		// the Workers AI catalog, which would claim tool support the gateway does not offer.
 		const explicitWorkerRoutes = new Set(
-			modelsDevChatModels(ctx.sources.modelsDev, "cloudflare-ai-gateway")
+			modelsDevModelsOfType(ctx.sources.modelsDev, "cloudflare-ai-gateway", "chat")
 				.filter((source) => source.id.startsWith("workers-ai/"))
 				.map((source) => source.id),
 		);
