@@ -55,6 +55,8 @@ See the checked [sessions example](../examples/sdk/11-sessions.ts) for creating,
 
 `session.dispose()` aborts active work, invalidates extension contexts, disconnects from the agent, and removes event listeners. Call it when the session is no longer needed.
 
+[Background Bash jobs](cli.md#background-shell-jobs) belong to the live `AgentSession`, not its persisted `SessionManager`. Disposal requests that running jobs stop without waking the model. Before replacing the session, `AgentSessionRuntime` waits up to two seconds for job cleanup and withholds results that did not finish in time. A job accepted by a live model call can wake that session once to deliver a completion notice. Direct host dispatch cannot launch a background job, even through a Codemode script, but can collect or stop an existing job by its full ID when `bash_job` is available.
+
 `AgentSessionRuntime` adds `newSession()`, `switchSession()`, `fork()`, and `importFromJsonl()`. Each operation replaces the active `AgentSession` and recreates services for the target working directory.
 
 After a runtime replacement, subscriptions belong to the old `AgentSession` and must be rebound. See the [session runtime example](../examples/sdk/13-session-runtime.ts).

@@ -33,7 +33,7 @@ export type PowerShellOperations = BashOperations;
 export type PowerShellSpawnContext = BashSpawnContext;
 export type PowerShellSpawnHook = BashSpawnHook;
 export type PowerShellToolDetails = BashToolDetails;
-export type PowerShellToolInput = BashToolInput;
+export type PowerShellToolInput = Omit<BashToolInput, "background">;
 
 export interface PowerShellToolOptions
 	extends Pick<BashToolOptions, "operations" | "exposeSessionEnvironment" | "spawnHook"> {}

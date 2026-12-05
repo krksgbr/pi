@@ -2,13 +2,14 @@
 // saved to a temp file keeps its in-memory tail and says why the full output is missing.
 import type * as fs from "node:fs";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import type * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const fsMocks = vi.hoisted(() => ({
-	failure: undefined as "write" | "close" | "exists" | undefined,
+	failure: undefined as "write" | "close" | "exists" | "reopen" | undefined,
 	createdPaths: [] as string[],
 }));
 
@@ -27,7 +28,7 @@ vi.mock("node:fs", async (importOriginal) => {
 		...actual,
 		createWriteStream: (path: string, options: Parameters<typeof actual.createWriteStream>[1]) => {
 			const failure = fsMocks.failure;
-			if (failure === undefined) return actual.createWriteStream(path, options);
+			if (failure === undefined || failure === "reopen") return actual.createWriteStream(path, options);
 			actual.writeFileSync(path, "partial");
 			fsMocks.createdPaths.push(path);
 			const stream = new Writable({
@@ -51,6 +52,19 @@ vi.mock("node:fs", async (importOriginal) => {
 	};
 });
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof fsPromises>();
+	return {
+		...actual,
+		async open(path: Parameters<typeof actual.open>[0], flags?: string | number, mode?: number) {
+			if (fsMocks.failure === "reopen" && String(path).startsWith(join(tempRoot, "pi-bash-"))) {
+				throw fsError("EACCES", "permission denied reopening the output file");
+			}
+			return actual.open(path, flags, mode);
+		},
+	};
+});
+
 import { executeBashWithOperations } from "../src/core/bash-executor.ts";
 import { type BashExecutionMessage, bashExecutionToText } from "../src/core/messages.ts";
 import {
@@ -59,7 +73,10 @@ import {
 	type BashToolOutput,
 	createBashTool,
 	createBashToolDefinition,
+	createJobCapableBashToolDefinition,
 } from "../src/core/tools/bash.ts";
+import { BashJobs } from "../src/core/tools/bash-jobs.ts";
+import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import type { TruncationResult } from "../src/core/tools/truncate.ts";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
@@ -184,6 +201,44 @@ describe("createOutputFileStream", () => {
 });
 
 describe("bash tool", () => {
+	it.each([
+		["write", "ENOSPC"],
+		["reopen", "EACCES"],
+	] as const)("settles a detached nonzero command with its tail when spill %s fails", async (failure, code) => {
+		fsMocks.failure = failure;
+		const jobs = new BashJobs(() => {});
+		const args = { command: "seq 300000", background: true };
+		jobs.authorize(args, {
+			callId: "call",
+			runSignal: new AbortController().signal,
+			mayStart: () => true,
+			guard: async (result) => result,
+		});
+		const tool = wrapToolDefinition(
+			createJobCapableBashToolDefinition(tempRoot, { operations: printing(LONG, 7) }, jobs),
+		);
+		const receipt = await tool.execute("call", args);
+		const { job_id } = receipt.structuredContent as { job_id: string };
+		const result = await jobs.collect({ action: "wait", job_id }, undefined);
+		expect(result.isError).toBe(true);
+		expect(jobs.rows()).toMatchObject([{ id: job_id, status: { kind: "exited", code: 7 } }]);
+		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		expect(text).toContain(code);
+		expect(text).toContain("Command exited with code 7");
+		expect(result.details).toMatchObject({ fullOutputError: expect.stringContaining(code) });
+		const output = result.structuredContent as BashToolOutput;
+		expect(output).toMatchObject({ exit_code: 7, truncated: true, full_output_error: expect.stringContaining(code) });
+		expect(output.full_output_path).toBeUndefined();
+		expect(output.output.endsWith("299999\n300000\n")).toBe(true);
+		for (const path of fsMocks.createdPaths) expect(existsSync(path)).toBe(false);
+	});
+
+	it("still rejects a foreground run when the saved spill cannot be read", async () => {
+		fsMocks.failure = "reopen";
+		await expect(
+			createBashTool(tempRoot, { operations: printing(LONG, 7) }).execute("call", { command: "seq 300000" }),
+		).rejects.toThrow("EACCES");
+	});
 	it.each(["open", "write"] as const)("keeps the output tail when the temp file %s fails", async (failure) => {
 		const code = failOutputFiles(failure);
 		const result = await createBashTool(tempRoot, { operations: printing(LONG) }).execute("call", {

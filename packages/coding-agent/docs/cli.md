@@ -129,7 +129,7 @@ See [Settings](settings.md#tools) for configuring the default tool selection.
 - `-nt`, `--no-tools`<br>
   Starts with all built-in, extension, custom, and MCP tools disabled.
 
-Default enabled tools are `read`, `bash`, `edit`, and `write`, unless `defaultTools` changes them. `--tools` with plain names replaces the whole selection, so name every tool you want. Like `defaultTools`, it also accepts a list of only `+name` and `-name` entries, which adds tools to or removes them from the default selection: `pi --tools +codemode,-write` keeps the other default tools, enables `codemode`, and disables `write`. These entries take exact tool names, not `*` patterns; use `--exclude-tools` to disable tools by pattern. Plain names and `+name`/`-name` entries cannot be mixed. `/reload` enables tools newly added to `defaultTools`, but a tool removed with `-name` stays removed.
+Default enabled tools are `read`, `bash`, `edit`, `write`, and `bash_job`, unless `defaultTools` changes them. `--tools` with plain names replaces the whole selection, so name every tool you want. Like `defaultTools`, it also accepts a list of only `+name` and `-name` entries, which adds tools to or removes them from the default selection: `pi --tools +codemode,-write` keeps the other default tools, enables `codemode`, and disables `write`. These entries take exact tool names, not `*` patterns; use `--exclude-tools` to disable tools by pattern. Plain names and `+name`/`-name` entries cannot be mixed. `/reload` enables tools newly added to `defaultTools`, but a tool removed with `-name` stays removed.
 
 <a id="mcp-tools"></a>
 
@@ -144,7 +144,8 @@ The MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `re
 | Built-in | Purpose |
 |---|---|
 | `read` | Read text files and supported images |
-| `bash` | Run shell commands |
+| `bash` | Run shell commands; optionally [run one in the background](#background-shell-jobs) |
+| `bash_job` | Wait for or stop a background Bash job |
 | `powershell` | Run PowerShell commands on Windows |
 | `edit` | Apply exact text replacements to an existing file |
 | `write` | Create or overwrite a file |
@@ -158,6 +159,26 @@ Built-in extensions add two more tools. They are off by default; the MCP extensi
 |---|---|
 | `codemode` | Run JavaScript that calls the other tools, for example in parallel with `Promise.allSettled`; only the script's output reaches the model |
 | `tool_search` | Search tools that are not declared to the model (`codemode` and `deferred` exposure, such as MCP tools) and declare the matches for the next call |
+
+### Background shell jobs
+
+Bash waits by default. To overlap a noninteractive command with independent work, a live model call can set `background: true`. Both stock tools, `bash` and `bash_job`, must be active. If `bash_job` is hidden from the model, it must be reachable through an available Codemode tool. [Direct host dispatch](sdk.md#session-lifecycle) cannot start these jobs.
+
+If you select tools explicitly, include both; a resumed session that did not have `bash_job` can add it with `--tools +bash_job`.
+
+```js
+bash({ command: "just check", background: true, timeout: 600 })
+bash_job({ action: "wait", job_id: id })
+bash_job({ action: "stop", job_id: id })
+```
+
+The launch returns `{ job_id, status: "running" }`, meaning the job was accepted, not that it succeeded. If no caller is already waiting for the result, Pi normally receives the exit status and a short output tail as a follow-up. The tail uses the result after tool-result hooks have run and may include the path to Bash's saved full output.
+
+Use the full ID in `bash_job` to wait for the result, stop the job, or retrieve it again if you need more output. A wait deadline (`wait_ms`, in milliseconds) hands control back without stopping the command. The Bash `timeout` is a command deadline in seconds.
+
+Open `/jobs` to see commands, status, and elapsed time, even while Pi is working. Use Up and Down to select a job, `x` to stop the selected running job, and Esc to close. The table shows no command output. The count above the editor disappears when no jobs are running.
+
+A live session keeps up to eight running jobs and 64 accepted jobs in total, including collected outcomes. These limits do not bound the size of Bash's full-output temp files. A new, resumed, or forked session does not inherit jobs. Switching branches or reloading drops completion notices that have not been delivered; the results remain collectible. `/reload` also stops running jobs. In one-shot print mode, collect the job before the session exits.
 
 ### Enable codemode
 

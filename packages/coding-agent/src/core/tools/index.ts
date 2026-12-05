@@ -81,7 +81,13 @@ export {
 
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { type BashToolOptions, createBashTool, createBashToolDefinition } from "./bash.ts";
+import {
+	type BashToolOptions,
+	createBashTool,
+	createBashToolDefinition,
+	createJobCapableBashToolDefinition,
+} from "./bash.ts";
+import { type BashJobs, createBashJobToolDefinition } from "./bash-jobs.ts";
 import { createEditTool, createEditToolDefinition, type EditToolOptions } from "./edit.ts";
 import { createFindTool, createFindToolDefinition, type FindToolOptions } from "./find.ts";
 import { createGrepTool, createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
@@ -179,10 +185,17 @@ export function createReadOnlyToolDefinitions(cwd: string, options?: ToolsOption
 	];
 }
 
-export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): Record<ToolName, ToolDef> {
+export function createAllToolDefinitions(
+	cwd: string,
+	options?: ToolsOptions,
+	jobs?: BashJobs,
+): Record<ToolName, ToolDef> & { bash_job?: ToolDef } {
 	return {
 		read: createReadToolDefinition(cwd, options?.read),
-		bash: createBashToolDefinition(cwd, options?.bash),
+		bash: jobs
+			? createJobCapableBashToolDefinition(cwd, options?.bash ?? {}, jobs)
+			: createBashToolDefinition(cwd, options?.bash),
+		...(jobs ? { bash_job: createBashJobToolDefinition(jobs) } : {}),
 		powershell: createPowerShellToolDefinition(cwd, options?.powershell),
 		edit: createEditToolDefinition(cwd, options?.edit),
 		write: createWriteToolDefinition(cwd, options?.write),

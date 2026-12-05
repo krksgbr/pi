@@ -1017,9 +1017,15 @@ export class ExtensionRunner {
 
 	/**
 	 * Create the context for executing the tool call `toolCallId`: the extension context plus
-	 * `tools` and `executeTool()`. `signal` is the default signal of nested calls.
+	 * `tools` and `executeTool()`. `signal` is the default cancellation for nested calls.
+	 * `modelRunSignal` identifies the logical run that authorized the root call, independent of
+	 * a nested caller's own cancellation signal. Host dispatch does not issue this authority.
 	 */
-	createToolContext(toolCallId: string, signal: AbortSignal | undefined): ExtensionToolContext {
+	createToolContext(
+		toolCallId: string,
+		signal: AbortSignal | undefined,
+		modelRunSignal?: AbortSignal,
+	): ExtensionToolContext {
 		const runner = this;
 		// createContext() returns a fresh object, so adding properties does not affect other contexts.
 		return Object.defineProperties(this.createContext() as ExtensionToolContext, {
@@ -1042,7 +1048,13 @@ export class ExtensionRunner {
 							isError: true,
 						};
 					}
-					return runner.executeToolFn(toolCallId, name, args, { ...options, signal: options.signal ?? signal });
+					return runner.executeToolFn(
+						toolCallId,
+						name,
+						args,
+						{ ...options, signal: options.signal ?? signal },
+						modelRunSignal,
+					);
 				},
 			},
 		});
@@ -1259,13 +1271,17 @@ export class ExtensionRunner {
 		return modified ? currentMessage : undefined;
 	}
 
-	async emitToolResult(event: ToolResultEvent): Promise<ToolResultEventResult | undefined> {
+	async emitToolResult(
+		event: ToolResultEvent,
+		mode: "ordinary" | "guarded" = "ordinary",
+	): Promise<ToolResultEventResult | undefined> {
 		const ctx = this.createContext();
 		const currentEvent: ToolResultEvent = { ...event };
 		let modified = false;
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "tool_result")) {
 			for (const handler of handlers) {
+				if (mode === "guarded") this.assertActive();
 				try {
 					const handlerResult = (await handler(currentEvent, ctx)) as ToolResultEventResult | undefined;
 					if (!handlerResult) continue;
@@ -1274,6 +1290,8 @@ export class ExtensionRunner {
 						currentEvent.content = handlerResult.content;
 						// Structured content that is not replaced along with the content may no longer match it.
 						if (handlerResult.structuredContent === undefined) delete currentEvent.structuredContent;
+						// Old Bash details can contain the removed output or a path to the full, unredacted file.
+						if (mode === "guarded" && handlerResult.details === undefined) currentEvent.details = {};
 						modified = true;
 					}
 					if (handlerResult.details !== undefined) {
@@ -1293,6 +1311,11 @@ export class ExtensionRunner {
 						modified = true;
 					}
 				} catch (err) {
+					if (mode === "guarded") {
+						const error = "The Bash job result was withheld because an extension tool_result handler failed.";
+						this.emitError({ extensionPath: ext.path, event: "tool_result", error });
+						throw new Error(error);
+					}
 					const message = err instanceof Error ? err.message : String(err);
 					const stack = err instanceof Error ? err.stack : undefined;
 					this.emitError({

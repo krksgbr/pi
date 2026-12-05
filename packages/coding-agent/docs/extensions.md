@@ -1005,7 +1005,7 @@ pi.on("tool_call", async (event, ctx) => {
 
   // Built-in tools: no type params needed
   if (isToolCallEventType("bash", event)) {
-    // event.input is { command: string; timeout?: number }
+    // event.input is { command: string; timeout?: number; background?: boolean }
     event.input.command = `source ~/.profile\n${event.input.command}`;
 
     if (event.input.command.includes("rm -rf")) {
@@ -1057,7 +1057,9 @@ In parallel tool mode, `tool_result` and `tool_execution_end` may interleave in 
 - Handlers can return partial patches (`content`, `details`, `structuredContent`, `isError`, or `usage`); omitted fields keep their current values
 - Replacing `content` without returning `structuredContent` drops the structured content, because it may no longer match
 
-Use `ctx.signal` for nested async work inside the handler. This lets Esc cancel model calls, `fetch()`, and other abort-aware operations started by the extension. It becomes unavailable when the physical execution ends, before awaited `agent_settled` handlers finish, so capture [`ctx.runSignal`](#ctxrunsignal) when queued work must stay cancellable through recovery and settlement.
+A stock Bash background launch returns a receipt before any output is ready. `tool_result` skips that receipt and runs once on the final Bash output using the original tool call ID, parent call ID, and rewritten input. It can run after that turn or script ended. `bash_job` collects the guarded value and then runs its own `tool_result` handlers. For these results, replacing content without replacing details also drops old details (which can point to unredacted files). If a result handler throws, Pi withholds the unguarded result.
+
+Use `ctx.signal` for nested async work inside the handler. This lets Esc cancel model calls, `fetch()`, and other abort-aware operations started by the extension. It becomes unavailable when the physical execution ends, before awaited `agent_settled` handlers finish, so capture [`ctx.runSignal`](#ctxrunsignal) when queued work must stay cancellable through recovery and settlement. A detached Bash result can arrive while Pi is idle or processing a different run, so do not treat these context signals as the original call's signal.
 
 ```typescript
 import { isBashToolResult } from "@earendil-works/pi-coding-agent";

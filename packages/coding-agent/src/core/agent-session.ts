@@ -131,7 +131,6 @@ import {
 	type TreeNavigationTarget,
 	type TreePreparation,
 	type TurnStartEvent,
-	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
@@ -168,9 +167,10 @@ import {
 	normalizeBuildSystemPromptOptions,
 	type SystemPromptModel,
 } from "./system-prompt.ts";
-import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
+import { type BashOperations, createLocalBashOperations, foregroundBashDeclaration } from "./tools/bash.ts";
+import { BashJobs } from "./tools/bash-jobs.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
-import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
+import { createToolDefinitionFromAgentTool, wrapToolDefinition } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
 import {
 	findLatestResponse,
@@ -342,7 +342,7 @@ export interface AgentSessionConfig {
 	modelRuntime: ModelRuntime;
 	/** Keeps the prompt cache entry of the last session request warm. */
 	cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
-	/** Initial active built-in tool names. Default: [read, bash, edit, write] */
+	/** Initial active built-in tool names. Defaults to {@link DEFAULT_TOOL_NAMES}. */
 	initialActiveToolNames?: string[];
 	/**
 	 * Whether the initial tools come from the `defaultTools` setting. When true, a resumed session
@@ -588,6 +588,7 @@ export class AgentSession {
 	// Bash execution state
 	private readonly _bashAbortControllers = new Set<AbortController>();
 	private _pendingBashMessages: BashExecutionMessage[] = [];
+	private readonly _queuedBashJobNotices = new Set<CustomMessage>();
 
 	// Extension system
 	private _extensionRunner!: ExtensionRunner;
@@ -641,6 +642,27 @@ export class AgentSession {
 
 	private _modelRuntime: ModelRuntime;
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+
+	readonly bashJobs = new BashJobs((id, content, mayAdmit) => {
+		const runner = this._extensionRunner;
+		if (this._inputClosed) return;
+		void this._submitCustomMessage(
+			{
+				customType: "bash-job-complete",
+				display: true,
+				content,
+				details: { job_id: id },
+			},
+			{ deliverAs: "followUp", triggerTurn: true },
+			mayAdmit,
+		).catch((error: unknown) => {
+			runner.emitError({
+				extensionPath: "<runtime>",
+				event: "bash-job-complete",
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
+	});
 
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
@@ -869,35 +891,100 @@ export class AgentSession {
 	private _installAgentToolHooks(): void {
 		this.agent.beforeToolCall = (context) => {
 			this._activeToolBatchSize = context.assistantMessage.content.filter((part) => part.type === "toolCall").length;
-			return this._beforeToolCall(context);
+			return this._beforeToolCall(context, this.runSignal);
 		};
 		this.agent.afterToolCall = (context) => this._afterToolCall(context);
 	}
 
 	/** `tool_call` handlers. `parentToolCallId` is set for calls another tool made. */
 	private async _beforeToolCall(
-		{ toolCall, args }: BeforeToolCallContext,
+		{ toolCall, args, assistantMessage }: BeforeToolCallContext,
+		runSignal: AbortSignal | undefined,
 		parentToolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
 		const runner = this._extensionRunner;
-		if (!runner.hasHandlers("tool_call")) {
-			return undefined;
-		}
-
+		const input = args as Record<string, unknown>;
+		let beforeResult: BeforeToolCallResult | undefined;
 		try {
-			return await runner.emitToolCall({
-				type: "tool_call",
-				toolName: toolCall.name,
-				toolCallId: toolCall.id,
-				...(parentToolCallId ? { parentToolCallId } : {}),
-				input: args as Record<string, unknown>,
-			});
-		} catch (err) {
-			if (err instanceof Error) {
-				throw err;
+			if (runner.hasHandlers("tool_call")) {
+				beforeResult = await runner.emitToolCall({
+					type: "tool_call",
+					toolName: toolCall.name,
+					toolCallId: toolCall.id,
+					...(parentToolCallId ? { parentToolCallId } : {}),
+					input,
+				});
 			}
+		} catch (err) {
+			if (err instanceof Error) throw err;
 			throw new Error(`Extension failed, blocking execution: ${String(err)}`);
 		}
+		if (
+			toolCall.name === "bash" &&
+			input.background === true &&
+			!beforeResult?.block &&
+			runSignal &&
+			(!parentToolCallId ||
+				assistantMessage.content.some(
+					(part) =>
+						part.type === "toolCall" &&
+						(parentToolCallId === part.id || parentToolCallId.startsWith(`${part.id}/`)),
+				))
+		) {
+			const identity = {
+				toolName: "bash",
+				toolCallId: toolCall.id,
+				input: { ...input },
+				...(parentToolCallId ? { parentToolCallId } : {}),
+			};
+			this.bashJobs.authorize(input, {
+				callId: toolCall.id,
+				runSignal,
+				// Parallel sibling hooks may change the loadout after preflight but before Bash executes.
+				mayStart: () => {
+					const active = new Set(this.getActiveToolNames());
+					return (
+						this.runSignal === runSignal &&
+						!this._inputClosed &&
+						this._extensionRunner === runner &&
+						this._isStockTool("bash") &&
+						this._hasBashJobCollector(active) &&
+						(!this._hiddenDeclarations.has("bash_job") ||
+							(active.has("codemode") && !this._hiddenDeclarations.has("codemode")))
+					);
+				},
+				guard: async (result) => {
+					runner.assertActive();
+					const patch = await this._processToolResult(
+						runner,
+						identity,
+						result,
+						result.isError === true,
+						"guarded",
+					);
+					runner.assertActive();
+					if (!patch) return result;
+					// Use the hook's whole result. In particular, never put back omitted structured content or details.
+					return {
+						content: patch.content ?? result.content,
+						details: patch.details,
+						structuredContent: patch.structuredContent,
+						isError: patch.isError,
+						usage: patch.usage,
+					};
+				},
+			});
+		}
+		return beforeResult;
+	}
+
+	private _isStockTool(name: "bash" | "bash_job"): boolean {
+		const definition = this._baseToolDefinitions.get(name);
+		return (
+			!this._baseToolsOverride &&
+			definition !== undefined &&
+			this._toolDefinitions.get(name)?.definition === definition
+		);
 	}
 
 	/** `tool_result` handlers and image normalization. `parentToolCallId` is set for calls another tool made. */
@@ -905,20 +992,43 @@ export class AgentSession {
 		{ toolCall, args, result, isError }: AfterToolCallContext,
 		parentToolCallId?: string,
 	): Promise<AfterToolCallResult | undefined> {
-		const runner = this._extensionRunner;
+		const jobResult = this.bashJobs.takeToolResultKind(toolCall.id, result);
+		// The receipt is metadata. Only the detached run's own result goes through its Bash hook.
+		if (jobResult === "launch") return undefined;
+		return this._processToolResult(
+			this._extensionRunner,
+			{
+				toolName: toolCall.name,
+				toolCallId: toolCall.id,
+				...(parentToolCallId ? { parentToolCallId } : {}),
+				input: args as Record<string, unknown>,
+			},
+			result,
+			isError,
+			jobResult === "collection" ? "guarded" : "ordinary",
+		);
+	}
+
+	private async _processToolResult(
+		runner: ExtensionRunner,
+		identity: { toolName: string; toolCallId: string; parentToolCallId?: string; input: Record<string, unknown> },
+		result: AgentToolResult<unknown>,
+		isError: boolean,
+		mode: "guarded" | "ordinary",
+	): Promise<AfterToolCallResult | undefined> {
 		const hookResult = runner.hasHandlers("tool_result")
-			? await runner.emitToolResult({
-					type: "tool_result",
-					toolName: toolCall.name,
-					toolCallId: toolCall.id,
-					...(parentToolCallId ? { parentToolCallId } : {}),
-					input: args as Record<string, unknown>,
-					content: result.content,
-					details: result.details,
-					...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
-					isError,
-					usage: result.usage,
-				})
+			? await runner.emitToolResult(
+					{
+						type: "tool_result",
+						...identity,
+						content: result.content,
+						details: result.details,
+						...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
+						isError,
+						usage: result.usage,
+					},
+					mode,
+				)
 			: undefined;
 
 		const content = hookResult?.content ?? result.content ?? [];
@@ -936,10 +1046,10 @@ export class AgentSession {
 		// The hook result already dropped structured content that replaced content no longer matches.
 		return {
 			content: normalizedContent,
-			details: hookResult?.details,
+			details: hookResult ? hookResult.details : result.details,
 			structuredContent: hookResult ? hookResult.structuredContent : result.structuredContent,
 			isError: hookResult?.isError ?? isError,
-			usage: hookResult?.usage,
+			usage: hookResult ? hookResult.usage : result.usage,
 		};
 	}
 
@@ -952,11 +1062,12 @@ export class AgentSession {
 		name: string,
 		args: unknown,
 		options: ExecuteToolOptions,
+		modelRunSignal: AbortSignal | undefined,
 	): Promise<AgentToolCallOutcome> {
 		this._nestedToolCalls ??= new NestedToolCallRunner({
 			getTools: () => this._getCallableTools(),
 			isSequential: () => this.agent.toolExecution === "sequential",
-			runToolCall: (toolCall, parentId, signal, onUpdate) => {
+			runToolCall: (toolCall, parentId, signal, onUpdate, modelRunSignal) => {
 				const assistantMessage = this._findLastAssistantMessage();
 				if (!assistantMessage) {
 					return Promise.resolve({
@@ -969,7 +1080,7 @@ export class AgentSession {
 					tools: this._getCallableTools(),
 					assistantMessage,
 					context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
-					beforeToolCall: (context) => this._beforeToolCall(context, parentId),
+					beforeToolCall: (context) => this._beforeToolCall(context, modelRunSignal, parentId),
 					afterToolCall: (context) => this._afterToolCall(context, parentId),
 					signal,
 					onUpdate,
@@ -980,7 +1091,7 @@ export class AgentSession {
 				this._emit(event);
 			},
 		});
-		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
+		return this._nestedToolCalls.execute(parentToolCallId, name, args, options, modelRunSignal);
 	}
 
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
@@ -1136,8 +1247,13 @@ export class AgentSession {
 		return directToolExecutionReservations.dispatch(options.executionKey, options.toolCallId, async () => {
 			assertAuthority();
 			const tool = this._toolRegistry.get(call.tool);
-			if (!tool) return errorResult(`Tool ${call.tool} not found`);
-
+			const definition = this._toolDefinitions.get(call.tool)?.definition;
+			if (!tool || !definition) return errorResult(`Tool ${call.tool} not found`);
+			if (call.tool === "bash" && this._isStockTool("bash") && call.arguments.background === true) {
+				return errorResult(
+					"Background Bash cannot start from direct tool dispatch. Omit background to run in the foreground.",
+				);
+			}
 			let args: Record<string, unknown>;
 			try {
 				args = (tool.prepareArguments ? tool.prepareArguments(call.arguments) : call.arguments) as Record<
@@ -1184,32 +1300,41 @@ export class AgentSession {
 			let result: AgentToolResult<unknown>;
 			let isError = false;
 			try {
-				result = await tool.execute(options.toolCallId, args, options.signal, (partialResult) => {
-					if (!acceptingUpdates) return;
-					try {
-						assertAuthority();
-					} catch {
-						acceptingUpdates = false;
-						return;
-					}
-					const updateEvent = runner
-						.emit({
-							type: "tool_execution_update",
-							toolCallId: options.toolCallId,
-							toolName: call.tool,
-							args,
-							partialResult,
-						})
-						.catch((error: unknown) => {
-							runner.emitError({
-								extensionPath: "<direct-tool-dispatch>",
-								event: "tool_execution_update",
-								error: error instanceof Error ? error.message : String(error),
-							});
-						})
-						.finally(() => pendingUpdateEvents.delete(updateEvent));
-					pendingUpdateEvents.add(updateEvent);
-				});
+				// Host dispatch creates a tool context without model-run authority, even when the
+				// caller happens to run during an active model turn or dispatches Codemode.
+				const context = runner.createToolContext(options.toolCallId, options.signal);
+				result = await definition.execute(
+					options.toolCallId,
+					args,
+					options.signal,
+					(partialResult) => {
+						if (!acceptingUpdates) return;
+						try {
+							assertAuthority();
+						} catch {
+							acceptingUpdates = false;
+							return;
+						}
+						const updateEvent = runner
+							.emit({
+								type: "tool_execution_update",
+								toolCallId: options.toolCallId,
+								toolName: call.tool,
+								args,
+								partialResult,
+							})
+							.catch((error: unknown) => {
+								runner.emitError({
+									extensionPath: "<direct-tool-dispatch>",
+									event: "tool_execution_update",
+									error: error instanceof Error ? error.message : String(error),
+								});
+							})
+							.finally(() => pendingUpdateEvents.delete(updateEvent));
+						pendingUpdateEvents.add(updateEvent);
+					},
+					context,
+				);
 			} catch (error) {
 				result = errorResult(error instanceof Error ? error.message : String(error)).result;
 				isError = true;
@@ -1219,35 +1344,54 @@ export class AgentSession {
 			await Promise.allSettled([...pendingUpdateEvents]);
 			assertAuthority();
 
-			if (runner.hasHandlers("tool_result")) {
-				const hookResult = await runner.emitToolResult({
-					type: "tool_result",
-					toolName: call.tool,
-					toolCallId: options.toolCallId,
-					input: args,
-					content: result.content,
-					details: result.details,
-					isError,
-					usage: result.usage,
-				});
-				assertAuthority();
-				if (hookResult) {
-					result = {
-						...result,
-						content: hookResult.content ?? result.content,
-						details: hookResult.details ?? result.details,
-						usage: hookResult.usage ?? result.usage,
-					};
-					isError = hookResult.isError ?? isError;
+			if (this.bashJobs.takeToolResultKind(options.toolCallId, result) === "collection") {
+				isError = result.isError === true;
+				try {
+					const patch = await this._processToolResult(
+						runner,
+						{ toolName: call.tool, toolCallId: options.toolCallId, input: args },
+						result,
+						isError,
+						"guarded",
+					);
+					if (patch) {
+						isError = patch.isError ?? isError;
+						result = { ...result, ...patch, content: patch.content ?? result.content, isError };
+					}
+				} catch {
+					({ result, isError } = errorResult("The Bash job result could not be guarded and was withheld."));
 				}
-			}
+			} else {
+				if (runner.hasHandlers("tool_result")) {
+					const hookResult = await runner.emitToolResult({
+						type: "tool_result",
+						toolName: call.tool,
+						toolCallId: options.toolCallId,
+						input: args,
+						content: result.content,
+						details: result.details,
+						isError,
+						usage: result.usage,
+					});
+					assertAuthority();
+					if (hookResult) {
+						result = {
+							...result,
+							content: hookResult.content ?? result.content,
+							details: hookResult.details ?? result.details,
+							usage: hookResult.usage ?? result.usage,
+						};
+						isError = hookResult.isError ?? isError;
+					}
+				}
 
-			result = {
-				...result,
-				content: await normalizeToolResultImages(result.content ?? [], {
-					autoResizeImages: this.settingsManager.getImageAutoResize(),
-				}),
-			};
+				result = {
+					...result,
+					content: await normalizeToolResultImages(result.content ?? [], {
+						autoResizeImages: this.settingsManager.getImageAutoResize(),
+					}),
+				};
+			}
 			assertAuthority();
 			await runner.emit({
 				type: "tool_execution_end",
@@ -1866,6 +2010,9 @@ export class AgentSession {
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
 		// here. agent_start is awaited before the first request.
 		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
+		if (event.type === "message_start" && event.message.role === "custom") {
+			this._queuedBashJobNotices.delete(event.message);
+		}
 		// Record the calls a tool made through ctx.executeTool() and their usage on its result message.
 		if (this._nestedToolCalls) {
 			if (event.type === "message_start" && event.message.role === "toolResult") {
@@ -2190,6 +2337,8 @@ export class AgentSession {
 	 */
 	dispose(): void {
 		this._inputClosed = true;
+		this.bashJobs.dispose();
+		this._removeQueuedBashJobNotices();
 		this.cancelScheduledFailedTurnRecovery();
 		this._deferredCustomSubmissions.length = 0;
 		this._cancelInputAdmission("Input cancelled by session disposal");
@@ -2413,10 +2562,20 @@ export class AgentSession {
 	 * `codemode` or `deferred` tool.
 	 */
 	private _getCallableTools(active: ReadonlySet<string> = new Set(this.getActiveToolNames())): AgentTool[] {
-		return [...this._toolRegistry.values()].filter((tool) => {
+		const tools = [...this._toolRegistry.values()].filter((tool) => {
 			const exposure = this._getToolExposure(tool.name);
 			return exposure === "codemode" || exposure === "deferred" || (exposure === "direct" && active.has(tool.name));
 		});
+		return this._projectBashForLoadout(tools, active);
+	}
+
+	private _hasBashJobCollector(active: ReadonlySet<string>): boolean {
+		return active.has("bash_job") && this._isStockTool("bash_job");
+	}
+
+	private _projectBashForLoadout(tools: AgentTool[], active: ReadonlySet<string>): AgentTool[] {
+		if (!this._isStockTool("bash") || this._hasBashJobCollector(active)) return tools;
+		return tools.map((tool) => (tool.name === "bash" ? foregroundBashDeclaration(tool) : tool));
 	}
 
 	/**
@@ -2431,10 +2590,12 @@ export class AgentSession {
 	private _applyToolLoadout(toolNames: string[]): AgentTool[] {
 		const requested = new Set(toolNames);
 		const kept = this.getActiveToolNames().filter((name) => requested.has(name));
-		const tools = [...new Set([...kept, ...requested])].flatMap((name) => {
+		const available = [...new Set([...kept, ...requested])].flatMap((name) => {
 			const tool = this._toolRegistry.get(name);
 			return tool && this._getToolExposure(name) !== "hidden" && this._isActivatable(name) ? [tool] : [];
 		});
+		const active = new Set(available.map((tool) => tool.name));
+		const tools = this._projectBashForLoadout(available, active);
 		const hooks = tools.flatMap((tool) => {
 			const entry = this._toolDefinitions.get(tool.name);
 			return entry?.definition.prepareLoadout ? [entry] : [];
@@ -2444,7 +2605,7 @@ export class AgentSession {
 		if (hooks.length > 0) {
 			const loadout: ToolLoadout = {
 				declared: tools,
-				callable: this._getCallableTools(new Set(tools.map((tool) => tool.name))),
+				callable: this._getCallableTools(active),
 				registered: [...this._toolRegistry.values()],
 				getExposure: (name) => this._getToolExposure(name),
 				getNamespace: (name) => this._toolDefinitions.get(name)?.definition.namespace,
@@ -3626,6 +3787,14 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
+		await this._submitCustomMessage(message, options);
+	}
+
+	private async _submitCustomMessage<T>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
+		options: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" } | undefined,
+		mayAdmit?: () => boolean,
+	): Promise<void> {
 		const triggersRun = options?.triggerTurn === true && options.deliverAs !== "nextTurn";
 		const runner = this._extensionRunner;
 		const assertAvailable = () => {
@@ -3644,20 +3813,23 @@ export class AgentSession {
 			});
 		};
 		const admit = async () => {
+			if (mayAdmit && !mayAdmit()) return;
 			assertAvailable();
 			while (triggersRun) {
 				if (this._shouldDeferCustomSubmission()) {
+					// This holds the submission until a native queue or a run can admit it.
 					this._deferredCustomSubmissions.push(() => void admit().catch(reportFailure));
 					return;
 				}
 				if (this.isStreaming) break;
 				const model = this.model;
 				await this._validateModelAuth();
-				// Authentication can yield while the session starts a run or compaction.
+				// Authentication can yield while the session starts a run, switches branch, or closes.
+				if (mayAdmit && !mayAdmit()) return;
 				assertAvailable();
 				if (!this._shouldDeferCustomSubmission() && this.model === model) break;
 			}
-			void this._routeCustomMessage(message, options, reportFailure)?.catch(reportFailure);
+			void this._routeCustomMessage(message, options, reportFailure, mayAdmit)?.catch(reportFailure);
 		};
 		await admit();
 	}
@@ -3697,7 +3869,9 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 		reportFailure?: (error: unknown) => void,
+		mayAdmit?: () => boolean,
 	): Promise<void> | undefined {
+		if (mayAdmit && !mayAdmit()) return undefined;
 		if (options?.triggerTurn && options.deliverAs !== "nextTurn" && (this.isInputPending || this._inputClosed)) {
 			throw new Error("Cannot trigger a custom-message run while input admission is pending or closed.");
 		}
@@ -3715,6 +3889,7 @@ export class AgentSession {
 		} else if (this.isStreaming && options?.triggerTurn !== false) {
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(appMessage);
+				if (mayAdmit) this._queuedBashJobNotices.add(appMessage);
 			} else {
 				this.agent.steer(appMessage);
 			}
@@ -3722,7 +3897,7 @@ export class AgentSession {
 			if (this._isEmittingAgentSettled) {
 				this._deferredSettledActions.push(async () => {
 					try {
-						await this._routeCustomMessage(message, options, reportFailure);
+						await this._routeCustomMessage(message, options, reportFailure, mayAdmit);
 					} catch (error) {
 						if (!reportFailure) throw error;
 						reportFailure(error);
@@ -3743,6 +3918,11 @@ export class AgentSession {
 		return undefined;
 	}
 
+	/** Drop only native follow-ups that have not yet started, preserving other queued input. */
+	private _removeQueuedBashJobNotices(): void {
+		for (const notice of this._queuedBashJobNotices) this.agent.removeFollowUp(notice);
+		this._queuedBashJobNotices.clear();
+	}
 	private _appendCustomMessage(appMessage: CustomMessage): void {
 		this.sessionManager.appendCustomMessageEntry(
 			appMessage.customType,
@@ -3820,6 +4000,7 @@ export class AgentSession {
 		this._steeringMessages = [];
 		this._followUpMessages = [];
 		this.agent.clearAllQueues();
+		this._queuedBashJobNotices.clear();
 		this._emitQueueUpdate();
 		return { steering, followUp };
 	}
@@ -4973,7 +5154,8 @@ export class AgentSession {
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
 				previewSystemPrompt: () => this.previewSystemPrompt(),
-				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
+				executeTool: (callerId, name, args, options, runSignal) =>
+					this._executeNestedToolCall(callerId, name, args, options, runSignal),
 				getCallableTools: () => this._getCallableTools(),
 			},
 			{
@@ -5053,24 +5235,20 @@ export class AgentSession {
 				.filter((entry): entry is readonly [string, string[]] => entry !== undefined),
 		);
 		const runner = this._extensionRunner;
-		const wrappedExtensionTools = wrapRegisteredTools(allCustomTools, runner);
-		const wrappedBuiltInTools = wrapRegisteredTools(
-			Array.from(this._baseToolDefinitions.values())
-				.filter((definition) => this._isAllowedTool(definition.name))
-				.map((definition) => ({
-					definition,
-					sourceInfo: createSyntheticSourceInfo(`${BUILTIN_PATH_PREFIX}${definition.name}`, {
-						source: "builtin",
-					}),
-				})),
-			runner,
+		this._toolRegistry = new Map(
+			[...definitionRegistry].map(([name, { definition }]) => [
+				name,
+				wrapToolDefinition(definition, (id, signal) => {
+					const nested = this._nestedToolCalls?.getExecution(id);
+					const runSignal = nested
+						? nested.modelRunSignal
+						: signal && signal === this.agent.signal
+							? this.runSignal
+							: undefined;
+					return runner.createToolContext(id, signal, runSignal);
+				}),
+			]),
 		);
-
-		const toolRegistry = new Map(wrappedBuiltInTools.map((tool) => [tool.name, tool]));
-		for (const tool of wrappedExtensionTools as AgentTool[]) {
-			toolRegistry.set(tool.name, tool);
-		}
-		this._toolRegistry = toolRegistry;
 
 		const nextActiveToolNames = (
 			options?.activeToolNames ? [...options.activeToolNames] : [...previousActiveToolNames]
@@ -5085,8 +5263,8 @@ export class AgentSession {
 				}
 			}
 		} else if (options?.includeAllExtensionTools) {
-			for (const tool of wrappedExtensionTools) {
-				if (this._isActivatedOnRegistration(tool.name)) nextActiveToolNames.push(tool.name);
+			for (const { definition } of allCustomTools) {
+				if (this._isActivatedOnRegistration(definition.name)) nextActiveToolNames.push(definition.name);
 			}
 		} else if (!options?.activeToolNames) {
 			for (const toolName of this._toolRegistry.keys()) {
@@ -5127,10 +5305,15 @@ export class AgentSession {
 						createToolDefinitionFromAgentTool(tool),
 					]),
 				)
-			: createAllToolDefinitions(this._cwd, {
-					read: { autoResizeImages },
-					bash: { commandPrefix: shellCommandPrefix, shellPath },
-				});
+			: createAllToolDefinitions(
+					this._cwd,
+					{
+						read: { autoResizeImages },
+						bash: { commandPrefix: shellCommandPrefix, shellPath },
+					},
+					// The collector belongs to stock Bash, including when a host excludes Bash from its registry.
+					this._isAllowedTool("bash") ? this.bashJobs : undefined,
+				);
 
 		this._baseToolDefinitions = new Map(
 			Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition]),
@@ -5158,7 +5341,7 @@ export class AgentSession {
 
 		const defaultActiveToolNames = this._baseToolsOverride
 			? Object.keys(this._baseToolsOverride)
-			: ["read", "bash", "edit", "write"];
+			: [...DEFAULT_TOOL_NAMES];
 		const baseActiveToolNames = options.activeToolNames ?? defaultActiveToolNames;
 		this._refreshToolRegistry({
 			activeToolNames: baseActiveToolNames,
@@ -5174,10 +5357,13 @@ export class AgentSession {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
 
+		const jobsDraining = this.bashJobs.pauseAndDrain();
+		this._removeQueuedBashJobNotices();
 		this.cancelScheduledFailedTurnRecovery();
 		this._cancelInputAdmission("Input cancelled by extension reload");
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
+		await jobsDraining;
 		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
 		oldRunner.invalidate();
 		const getDefaultTools = () =>
@@ -5203,7 +5389,7 @@ export class AgentSession {
 			flagValues: previousFlagValues,
 			includeAllExtensionTools: true,
 		});
-
+		this.bashJobs.resume();
 		if (this._extensionsBound) {
 			await this._startExtensions({ type: "session_start", reason: "reload" }, options?.beforeSessionStart);
 		}
@@ -5601,6 +5787,9 @@ export class AgentSession {
 				return { cancelled: true, aborted: true };
 			}
 
+			// Results remain available in this session, but jobs from the branch we leave no longer wake it.
+			this.bashJobs.suppressWakes();
+			this._removeQueuedBashJobNotices();
 			// Switch leaf (with or without summary)
 			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			let summaryEntry: BranchSummaryEntry | undefined;

@@ -139,6 +139,7 @@ export interface NestedToolCallHost {
 		parentToolCallId: string,
 		signal: AbortSignal | undefined,
 		onUpdate: (partialResult: AgentToolResult<unknown>) => Promise<void>,
+		modelRunSignal: AbortSignal | undefined,
 	): Promise<AgentToolCallOutcome>;
 	emit(event: NestedToolExecutionEvent): Promise<void>;
 }
@@ -149,6 +150,8 @@ interface CallScope {
 	nextId: number;
 	/** Set inside a call that holds the exclusive queue, so its own nested calls do not wait on it. */
 	holdsQueue: boolean;
+	/** Logical model run that issued the root call, absent for host dispatch. */
+	modelRunSignal?: AbortSignal;
 }
 
 function textOf(result: AgentToolResult<unknown>): string {
@@ -178,6 +181,7 @@ export class NestedToolCallRunner {
 		name: string,
 		args: unknown,
 		options: NestedToolCallOptions = {},
+		modelRunSignal?: AbortSignal,
 	): Promise<AgentToolCallOutcome> {
 		let scope = this.scopes.get(callerId);
 		if (!scope) {
@@ -215,20 +219,27 @@ export class NestedToolCallRunner {
 			recorder: scope.recorder,
 			nextId: 1,
 			holdsQueue: scope.holdsQueue || exclusive,
+			modelRunSignal,
 		});
 		let outcome: AgentToolCallOutcome;
 		try {
-			outcome = await this.host.runToolCall(toolCall, callerId, options.signal, async (partialResult) => {
-				options.onUpdate?.(partialResult);
-				await this.host.emit({
-					type: "tool_execution_update",
-					toolCallId: toolCall.id,
-					toolName: name,
-					args: toolCall.arguments,
-					partialResult,
-					parentToolCallId: callerId,
-				});
-			});
+			outcome = await this.host.runToolCall(
+				toolCall,
+				callerId,
+				options.signal,
+				async (partialResult) => {
+					options.onUpdate?.(partialResult);
+					await this.host.emit({
+						type: "tool_execution_update",
+						toolCallId: toolCall.id,
+						toolName: name,
+						args: toolCall.arguments,
+						partialResult,
+						parentToolCallId: callerId,
+					});
+				},
+				modelRunSignal,
+			);
 		} finally {
 			this.scopes.delete(toolCall.id);
 			release?.();
@@ -249,6 +260,10 @@ export class NestedToolCallRunner {
 		return outcome;
 	}
 
+	/** Provides the origin to the tool context while a nested call is in its execution scope. */
+	getExecution(toolCallId: string): Pick<CallScope, "modelRunSignal"> | undefined {
+		return this.scopes.get(toolCallId);
+	}
 	/** Remove and return the record of the nested calls a model-issued call made. */
 	takeRecord(toolCallId: string): NestedCallSummary | undefined {
 		const scope = this.scopes.get(toolCallId);

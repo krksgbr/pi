@@ -223,8 +223,8 @@ export class OutputAccumulator {
 		return clippedText.trim().length === 0 ? this.tailText : clippedText;
 	}
 
-	/** The retained tail within `maxBytes`, marked as truncated only when output is missing. */
-	private readRetainedOutput(maxBytes: number): FullOutput {
+	/** Fall back to the retained tail when the spill is unavailable. Marks omitted output explicitly. */
+	readRetainedOutput(maxBytes: number): FullOutput {
 		let bytes = Buffer.from(this.getRetainedText(), "utf-8");
 		if (bytes.length > maxBytes) {
 			let start = bytes.length - maxBytes;

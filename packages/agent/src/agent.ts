@@ -158,6 +158,11 @@ class PendingMessageQueue {
 		this.messages.push(message);
 	}
 
+	remove(message: AgentMessage): void {
+		const index = this.messages.indexOf(message);
+		if (index !== -1) this.messages.splice(index, 1);
+	}
+
 	hasItems(): boolean {
 		return this.messages.length > 0;
 	}
@@ -312,6 +317,11 @@ export class Agent {
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void {
 		this.followUpQueue.enqueue(message);
+	}
+
+	/** Withdraw this exact follow-up while it is still queued; already delivered messages are unchanged. */
+	removeFollowUp(message: AgentMessage): void {
+		this.followUpQueue.remove(message);
 	}
 
 	/** Remove all queued steering messages. */

@@ -19,7 +19,7 @@ A script may start with an options line. It must be the first line; an options l
 - `max_output_tokens` (default 10000) limits the output. Longer output keeps its start and end, and the full text is written to a temp file whose path is included in the result. A script fails when its output passes 16777216 characters of text and base64 image data or 100000 `text()`, `image()`, and `console` calls; write large data to a file with a tool instead.
 - `timeout_ms` is a hard deadline for the whole script, including any wait for a free worker. It is unset by default. Image generation can take minutes, so do not set a short deadline for scripts that generate images.
 
-The result starts with `Script completed` or `Script failed`, the wall time, and the output. Text and image items appear in order, each on its own line. When the output has more than one text item (from `text()` or `return`), each starts with a `==> text N/M <==` line. `console` calls follow in one `<console_output>` block with one line per call. A failed script keeps its partial output, followed by `Script error:` and the error. Tool calls are real: calls made before a failure are not undone. Calls still running when the script ends are cancelled, and unawaited promises are discarded.
+The result starts with `Script completed` or `Script failed`, the wall time, and the output. Text and image items appear in order, each on its own line. When the output has more than one text item (from `text()` or `return`), each starts with a `==> text N/M <==` line. `console` calls follow in one `<console_output>` block with one line per call. A failed script keeps its partial output, followed by `Script error:` and the error. Tool calls are real: calls made before a failure are not undone. Calls still running when the script ends are cancelled, and unawaited promises are discarded. A background Bash job already accepted by the session keeps running independently of the script.
 
 ## Globals
 
@@ -67,6 +67,36 @@ Scripts look up APIs with `await api(...)`, which answers in compact TypeScript.
 Signatures show the first sentence of a description, marked `…` when there is more (search hits show up to 600 characters whole), and parameter notes up to 120 characters; outputs in lists are shown two levels deep. Ask for everything at once: `return await api("github", { query: "latest release" })`. `searchTools()`, `describeTool()`, `describeNamespace()`, and `ALL_TOOLS` answer as before.
 
 While `codemode` is active, `codemode.mode` in [settings](settings.md#tools) decides how the other tools are presented. With `on` (default) declared tools stay declared, and the descriptions of those that resolve to a value say how scripts call them and what the call resolves to; tools that resolve to their text say nothing, as text is the default. With `only` they are hidden from the model and listed in the `codemode` section instead, so the model calls them through scripts. Tool declarations in the `codemode` section, `api()`, `describeTool()`, and `ALL_TOOLS` carry the tools' prompt guidelines, since the system prompt rules only cover declared tools.
+
+### Background Bash
+
+A Codemode script can start a [background Bash job](cli.md#background-shell-jobs) when a live model call runs the script and both stock tools, `bash` and `bash_job`, are active and callable. A script started by [direct host dispatch](sdk.md#session-lifecycle) cannot launch a job.
+
+The declarations for job-capable Bash show a union of the usual exit result and a running receipt (`{ job_id: string; status: "running" }`). Foreground Bash still returns the unwrapped exit result. Narrow the union before using its fields. For example, start a check and keep its ID:
+
+```js
+const job = await tools.bash({ command: "just check", background: true, timeout: 600 });
+if (typeof job !== "object" || !("job_id" in job)) throw new Error("Expected a Bash job receipt");
+store("check", job.job_id);
+return job;
+```
+
+Pi normally receives a short completion result without another script. To wait for the result inside a script or retrieve it again, collect it explicitly. Omitting `wait_ms` waits for settlement, and cancelling this script only abandons the wait.
+
+```js
+const id = load("check");
+if (typeof id !== "string") throw new Error("No check job ID saved");
+try {
+  const result = await tools.bash_job({ action: "wait", job_id: id });
+  if (typeof result === "string") return result; // An extension replaced the result with text.
+  if ("exit_code" in result) return { status: result.exit_code, tail: result.output.slice(-2000) };
+  return result; // Running receipt, possible when wait_ms was set.
+} catch (error) {
+  return `Could not collect Bash output: ${error.message}`;
+}
+```
+
+A nonzero exit still resolves to a structured exit result. Timeouts, stops, operational failures, and error results whose structured data was stripped by a guard reject with the diagnostic and any retained text. Codemode does not reconstruct structured fields removed by a guard. A stored job ID does not reconnect to a process after session replacement or restart.
 
 ## Store values
 
