@@ -503,6 +503,9 @@ type ActiveContextTransition = {
 	};
 };
 
+// An idle wake gives before_agent_start a preview. The actual reports enter at the request boundary.
+type BashJobWake = { messageType: "bash-job"; message: CustomMessage };
+
 const isActiveContextTransitionState = (state: ContextTransitionLifecycleState): boolean =>
 	state.state === "requested" ||
 	state.state === "quiescing" ||
@@ -588,7 +591,7 @@ export class AgentSession {
 	// Bash execution state
 	private readonly _bashAbortControllers = new Set<AbortController>();
 	private _pendingBashMessages: BashExecutionMessage[] = [];
-	private readonly _queuedBashJobNotices = new Set<CustomMessage>();
+	private _bashWakeAuth?: AbortController;
 
 	// Extension system
 	private _extensionRunner!: ExtensionRunner;
@@ -643,26 +646,7 @@ export class AgentSession {
 	private _modelRuntime: ModelRuntime;
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
 
-	readonly bashJobs = new BashJobs((id, content, mayAdmit) => {
-		const runner = this._extensionRunner;
-		if (this._inputClosed) return;
-		void this._submitCustomMessage(
-			{
-				customType: "bash-job-complete",
-				display: true,
-				content,
-				details: { job_id: id },
-			},
-			{ deliverAs: "followUp", triggerTurn: true },
-			mayAdmit,
-		).catch((error: unknown) => {
-			runner.emitError({
-				extensionPath: "<runtime>",
-				event: "bash-job-complete",
-				error: error instanceof Error ? error.message : String(error),
-			});
-		});
-	});
+	readonly bashJobs = new BashJobs(() => this._scheduleBashJobWake());
 
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
@@ -710,6 +694,13 @@ export class AgentSession {
 		this._installAgentToolHooks();
 		this._installAgentNextTurnRefresh();
 		this._installAgentRequestProjection();
+		const previousTakeRequestMessages = this.agent.takeRequestMessages;
+		this.agent.takeRequestMessages = () => {
+			const messages = previousTakeRequestMessages?.() ?? [];
+			if (this._inputClosed || this._agentRunAbortRequested) return messages;
+			const notices = this.bashJobs.takeUnread();
+			return messages.length === 0 ? notices : [...messages, ...notices];
+		};
 		this._installAgentBoundaryHooks();
 		this._installHiddenDeclarationsProjection();
 		this._installAgentForcedPromptProjection();
@@ -920,10 +911,10 @@ export class AgentSession {
 			throw new Error(`Extension failed, blocking execution: ${String(err)}`);
 		}
 		if (
-			toolCall.name === "bash" &&
-			input.background === true &&
+			(toolCall.name === "bash_job" || (toolCall.name === "bash" && input.background === true)) &&
 			!beforeResult?.block &&
 			runSignal &&
+			this.runSignal === runSignal &&
 			(!parentToolCallId ||
 				assistantMessage.content.some(
 					(part) =>
@@ -931,6 +922,10 @@ export class AgentSession {
 						(parentToolCallId === part.id || parentToolCallId.startsWith(`${part.id}/`)),
 				))
 		) {
+			if (toolCall.name === "bash_job") {
+				this.bashJobs.authorizeCollection(input, { callId: toolCall.id, runSignal });
+				return beforeResult;
+			}
 			const identity = {
 				toolName: "bash",
 				toolCallId: toolCall.id,
@@ -992,10 +987,10 @@ export class AgentSession {
 		{ toolCall, args, result, isError }: AfterToolCallContext,
 		parentToolCallId?: string,
 	): Promise<AfterToolCallResult | undefined> {
-		const jobResult = this.bashJobs.takeToolResultKind(toolCall.id, result);
+		const receipt = this.bashJobs.takeToolReceipt(toolCall.id, result);
 		// The receipt is metadata. Only the detached run's own result goes through its Bash hook.
-		if (jobResult === "launch") return undefined;
-		return this._processToolResult(
+		if (receipt?.kind === "launch") return undefined;
+		const guarded = await this._processToolResult(
 			this._extensionRunner,
 			{
 				toolName: toolCall.name,
@@ -1005,8 +1000,16 @@ export class AgentSession {
 			},
 			result,
 			isError,
-			jobResult === "collection" ? "guarded" : "ordinary",
+			receipt?.kind === "collection" ? "guarded" : "ordinary",
 		);
+		if (receipt?.kind === "collection" && receipt.terminal) {
+			this.bashJobs.finalizeCollection(
+				toolCall.id,
+				parentToolCallId === undefined ? "transcript" : "nested",
+				receipt.terminal,
+			);
+		}
+		return guarded;
 	}
 
 	private async _processToolResult(
@@ -1091,7 +1094,9 @@ export class AgentSession {
 				this._emit(event);
 			},
 		});
-		return this._nestedToolCalls.execute(parentToolCallId, name, args, options, modelRunSignal);
+		const outcome = await this._nestedToolCalls.execute(parentToolCallId, name, args, options, modelRunSignal);
+		this.bashJobs.acknowledgeCollection(outcome.toolCall.id, "nested");
+		return outcome;
 	}
 
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
@@ -1344,7 +1349,7 @@ export class AgentSession {
 			await Promise.allSettled([...pendingUpdateEvents]);
 			assertAuthority();
 
-			if (this.bashJobs.takeToolResultKind(options.toolCallId, result) === "collection") {
+			if (this.bashJobs.takeToolReceipt(options.toolCallId, result)?.kind === "collection") {
 				isError = result.isError === true;
 				try {
 					const patch = await this._processToolResult(
@@ -1962,7 +1967,7 @@ export class AgentSession {
 	}
 
 	private _canResolveIdleWait(): boolean {
-		return this.isIdle && !this.isInputPending && this._settledActionDrainDepth === 0;
+		return this.isIdle && !this.isInputPending && this._settledActionDrainDepth === 0 && !this._bashWakeAuth;
 	}
 
 	private _resolveIdleWaitIfIdle(): void {
@@ -1976,12 +1981,13 @@ export class AgentSession {
 	}
 
 	private async _emitAgentSettled(): Promise<void> {
+		let aborted = false;
 		this._cacheWarmer?.onAgentSettled();
 		this._isAgentRunActive = false;
 		try {
 			this._isEmittingAgentSettled = true;
 			try {
-				const aborted = this._agentRunAbortRequested;
+				aborted = this._agentRunAbortRequested;
 				await this._extensionRunner.emit({
 					type: "agent_settled",
 					aborted,
@@ -1989,6 +1995,7 @@ export class AgentSession {
 				});
 				this._emit({ type: "agent_settled", aborted: this._agentRunAbortRequested });
 			} finally {
+				aborted = this._agentRunAbortRequested;
 				this._isEmittingAgentSettled = false;
 				this._agentRunAbortController = undefined;
 			}
@@ -2001,6 +2008,7 @@ export class AgentSession {
 				this._settledActionDrainDepth--;
 			}
 		} finally {
+			if (!aborted && this._lastActivityOutcome !== "aborted") this._scheduleBashJobWake();
 			this._resolveIdleWaitIfIdle();
 		}
 	}
@@ -2010,9 +2018,7 @@ export class AgentSession {
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
 		// here. agent_start is awaited before the first request.
 		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
-		if (event.type === "message_start" && event.message.role === "custom") {
-			this._queuedBashJobNotices.delete(event.message);
-		}
+		if (event.type === "agent_end") this.bashJobs.clearFinalizedCollections();
 		// Record the calls a tool made through ctx.executeTool() and their usage on its result message.
 		if (this._nestedToolCalls) {
 			if (event.type === "message_start" && event.message.role === "toolResult") {
@@ -2088,7 +2094,11 @@ export class AgentSession {
 				// Regular LLM message - persist as SessionMessageEntry
 				entryId = this.sessionManager.appendMessage(event.message);
 			}
-			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
+			if (entryId) {
+				this._entryIdsByMessage.set(event.message, entryId);
+				if (event.message.role === "toolResult")
+					this.bashJobs.acknowledgeCollection(event.message.toolCallId, "transcript");
+			}
 			if (capturesTransitionSource && entryId && event.message.role === "toolResult") {
 				transition.sourceBoundary = { leafId: entryId, result: event.message };
 			}
@@ -2338,7 +2348,7 @@ export class AgentSession {
 	dispose(): void {
 		this._inputClosed = true;
 		this.bashJobs.dispose();
-		this._removeQueuedBashJobNotices();
+		this._cancelBashWakeAuth();
 		this.cancelScheduledFailedTurnRecovery();
 		this._deferredCustomSubmissions.length = 0;
 		this._cancelInputAdmission("Input cancelled by session disposal");
@@ -2923,6 +2933,7 @@ export class AgentSession {
 			...outcome,
 		});
 		this._drainDeferredCustomSubmissions();
+		this._scheduleBashJobWake();
 		this._resolveIdleWaitIfIdle();
 	}
 
@@ -2939,7 +2950,7 @@ export class AgentSession {
 	 * execution and settlement. Submitted custom messages report execution failures before idle is released.
 	 */
 	private async _startRun(
-		trigger: BeforeAgentStartTrigger,
+		trigger: BeforeAgentStartTrigger | BashJobWake,
 		options: {
 			admission?: InputAdmission;
 			onStarted?: () => void;
@@ -2949,6 +2960,7 @@ export class AgentSession {
 		const { admission, onStarted, reportFailure } = options;
 		this.cancelScheduledFailedTurnRecovery();
 		this._isAgentRunActive = true;
+		this._cancelBashWakeAuth();
 		this._agentRunAbortController = new AbortController();
 		let messages: AgentMessage[];
 		try {
@@ -2973,14 +2985,21 @@ export class AgentSession {
 				if (!reportFailure) throw error;
 				reportFailure(error);
 			} finally {
+				const aborted = this._agentRunAbortRequested;
 				this._isAgentRunActive = false;
 				this._agentRunAbortController = undefined;
+				if (!aborted) this._scheduleBashJobWake();
 				this._resolveIdleWaitIfIdle();
 			}
 			return;
 		}
 
 		await this._runAgentLoop(async () => {
+			if (
+				trigger.messageType === "bash-job" &&
+				(this._inputClosed || this._agentRunAbortRequested || !this.bashJobs.hasUnread())
+			)
+				return false;
 			await this.agent.prompt(messages);
 			return true;
 		}, reportFailure);
@@ -3028,7 +3047,10 @@ export class AgentSession {
 	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
 	 * system patch first when the prompt changed.
 	 */
-	private async _prepareRun(trigger: BeforeAgentStartTrigger, admission?: InputAdmission): Promise<AgentMessage[]> {
+	private async _prepareRun(
+		trigger: BeforeAgentStartTrigger | BashJobWake,
+		admission?: InputAdmission,
+	): Promise<AgentMessage[]> {
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
 		const lastAssistant = this._findLastAssistantMessage();
@@ -3037,7 +3059,9 @@ export class AgentSession {
 		}
 
 		if (admission) this._assertInputAdmission(admission);
-		const result = await this._resolveBeforeAgentStart(trigger);
+		const result = await this._resolveBeforeAgentStart(
+			trigger.messageType === "bash-job" ? { messageType: "custom", message: trigger.message } : trigger,
+		);
 		if (admission) {
 			this._assertInputAdmission(admission, false);
 			// before_agent_start may intentionally select a model; validate that selection too.
@@ -3049,7 +3073,7 @@ export class AgentSession {
 		const messages: AgentMessage[] = [];
 		if (trigger.messageType === "custom") {
 			messages.push(trigger.message);
-		} else {
+		} else if (trigger.messageType === "user") {
 			// Normalize images after before_agent_start so extension-driven model selection
 			// determines the resize profile used for the request and history.
 			const normalized = await this._normalizePromptImages(trigger.images);
@@ -3268,6 +3292,7 @@ export class AgentSession {
 			const message = this._failedTurnToRecover(plan.failedEntryId);
 			if (!message) return;
 			this._isAgentRunActive = true;
+			this._cancelBashWakeAuth();
 			this._agentRunAbortController = new AbortController();
 			// Exact per-run prompt overrides are intentionally not in the transcript.
 			this._runSystemPromptOptions = runPrompt;
@@ -3761,12 +3786,12 @@ export class AgentSession {
 		}
 	}
 
-	private async _validateModelAuth(): Promise<void> {
+	private async _validateModelAuth(signal?: AbortSignal): Promise<void> {
 		const model = this.model;
 		if (!model) throw new Error(formatNoModelSelectedMessage());
 		const hasConfiguredAuth =
 			this._modelRuntime.hasConfiguredAuth(model.provider) ||
-			(await this._modelRuntime.checkAuth(model.provider)) !== undefined;
+			(await this._modelRuntime.checkAuth(model.provider, { signal })) !== undefined;
 		if (hasConfiguredAuth) return;
 		if (this._modelRuntime.isUsingOAuth(model.provider)) {
 			throw new Error(
@@ -3778,6 +3803,64 @@ export class AgentSession {
 		throw new Error(formatNoApiKeyFoundMessage(model.provider));
 	}
 
+	private _canWakeForBashJobs(): boolean {
+		return (
+			!this._inputClosed &&
+			this.isIdle &&
+			!this.agent.state.isStreaming &&
+			!this.isInputPending &&
+			!this._isEmittingAgentSettled &&
+			this._settledActionDrainDepth === 0 &&
+			!this._scheduledFailedTurnRecovery &&
+			!this._extensionRunner.signal.aborted &&
+			this.bashJobs.hasWakeCandidate()
+		);
+	}
+
+	private _cancelBashWakeAuth(): void {
+		const auth = this._bashWakeAuth;
+		if (!auth) return;
+		this._bashWakeAuth = undefined;
+		auth.abort();
+		this._resolveIdleWaitIfIdle();
+	}
+
+	private _scheduleBashJobWake(): void {
+		if (this._bashWakeAuth || !this._canWakeForBashJobs()) return;
+		const auth = new AbortController();
+		this._bashWakeAuth = auth;
+		const runner = this._extensionRunner;
+		const stillIdle = () =>
+			this._bashWakeAuth === auth && this._extensionRunner === runner && this._canWakeForBashJobs();
+		const reportFailure = (error: unknown) => {
+			runner.emitError({
+				extensionPath: "<runtime>",
+				event: "bash-job-complete",
+				error: error instanceof Error ? error.message : String(error),
+			});
+		};
+		const wake = async () => {
+			try {
+				while (true) {
+					const model = this.model;
+					await this._validateModelAuth(auth.signal);
+					if (!stillIdle()) return;
+					if (this.model === model) break;
+				}
+				// A user prompt can win during authentication and take the same results on its request.
+				this._bashWakeAuth = undefined;
+				const message = this.bashJobs.beginWake();
+				if (message) await this._startRun({ messageType: "bash-job", message }, { reportFailure });
+			} catch (error) {
+				if (stillIdle()) reportFailure(error);
+			} finally {
+				if (this._bashWakeAuth === auth) this._bashWakeAuth = undefined;
+				this._resolveIdleWaitIfIdle();
+			}
+		};
+		void wake();
+	}
+
 	/**
 	 * Acknowledge native custom-message admission without waiting for execution.
 	 * A triggering message is accepted into an in-memory queue during compaction or idle input preparation.
@@ -3786,14 +3869,6 @@ export class AgentSession {
 	async submitCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
-	): Promise<void> {
-		await this._submitCustomMessage(message, options);
-	}
-
-	private async _submitCustomMessage<T>(
-		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
-		options: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" } | undefined,
-		mayAdmit?: () => boolean,
 	): Promise<void> {
 		const triggersRun = options?.triggerTurn === true && options.deliverAs !== "nextTurn";
 		const runner = this._extensionRunner;
@@ -3813,7 +3888,6 @@ export class AgentSession {
 			});
 		};
 		const admit = async () => {
-			if (mayAdmit && !mayAdmit()) return;
 			assertAvailable();
 			while (triggersRun) {
 				if (this._shouldDeferCustomSubmission()) {
@@ -3825,11 +3899,10 @@ export class AgentSession {
 				const model = this.model;
 				await this._validateModelAuth();
 				// Authentication can yield while the session starts a run, switches branch, or closes.
-				if (mayAdmit && !mayAdmit()) return;
 				assertAvailable();
 				if (!this._shouldDeferCustomSubmission() && this.model === model) break;
 			}
-			void this._routeCustomMessage(message, options, reportFailure, mayAdmit)?.catch(reportFailure);
+			void this._routeCustomMessage(message, options, reportFailure)?.catch(reportFailure);
 		};
 		await admit();
 	}
@@ -3869,9 +3942,7 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 		reportFailure?: (error: unknown) => void,
-		mayAdmit?: () => boolean,
 	): Promise<void> | undefined {
-		if (mayAdmit && !mayAdmit()) return undefined;
 		if (options?.triggerTurn && options.deliverAs !== "nextTurn" && (this.isInputPending || this._inputClosed)) {
 			throw new Error("Cannot trigger a custom-message run while input admission is pending or closed.");
 		}
@@ -3889,7 +3960,6 @@ export class AgentSession {
 		} else if (this.isStreaming && options?.triggerTurn !== false) {
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(appMessage);
-				if (mayAdmit) this._queuedBashJobNotices.add(appMessage);
 			} else {
 				this.agent.steer(appMessage);
 			}
@@ -3897,7 +3967,7 @@ export class AgentSession {
 			if (this._isEmittingAgentSettled) {
 				this._deferredSettledActions.push(async () => {
 					try {
-						await this._routeCustomMessage(message, options, reportFailure, mayAdmit);
+						await this._routeCustomMessage(message, options, reportFailure);
 					} catch (error) {
 						if (!reportFailure) throw error;
 						reportFailure(error);
@@ -3918,11 +3988,6 @@ export class AgentSession {
 		return undefined;
 	}
 
-	/** Drop only native follow-ups that have not yet started, preserving other queued input. */
-	private _removeQueuedBashJobNotices(): void {
-		for (const notice of this._queuedBashJobNotices) this.agent.removeFollowUp(notice);
-		this._queuedBashJobNotices.clear();
-	}
 	private _appendCustomMessage(appMessage: CustomMessage): void {
 		this.sessionManager.appendCustomMessageEntry(
 			appMessage.customType,
@@ -4000,7 +4065,6 @@ export class AgentSession {
 		this._steeringMessages = [];
 		this._followUpMessages = [];
 		this.agent.clearAllQueues();
-		this._queuedBashJobNotices.clear();
 		this._emitQueueUpdate();
 		return { steering, followUp };
 	}
@@ -4043,6 +4107,7 @@ export class AgentSession {
 				: "Context transition cancelled by user",
 		);
 		this.agent.abort();
+		this._cancelBashWakeAuth();
 		await this.waitForIdle();
 	}
 
@@ -4564,6 +4629,7 @@ export class AgentSession {
 			admission?.controller.signal.removeEventListener("abort", onCancel);
 			this._clearManualCompactionState();
 			this._drainDeferredCustomSubmissions();
+			this._scheduleBashJobWake();
 		}
 	}
 
@@ -5136,6 +5202,7 @@ export class AgentSession {
 				hasPendingMessages: () => this.pendingMessageCount > 0,
 				shutdown: () => {
 					this._inputClosed = true;
+					this._cancelBashWakeAuth();
 					this._cancelInputAdmission("Input cancelled by extension shutdown");
 					this._extensionShutdownHandler?.();
 				},
@@ -5358,7 +5425,7 @@ export class AgentSession {
 		}
 
 		const jobsDraining = this.bashJobs.pauseAndDrain();
-		this._removeQueuedBashJobNotices();
+		this._cancelBashWakeAuth();
 		this.cancelScheduledFailedTurnRecovery();
 		this._cancelInputAdmission("Input cancelled by extension reload");
 		const oldRunner = this._extensionRunner;
@@ -5789,7 +5856,7 @@ export class AgentSession {
 
 			// Results remain available in this session, but jobs from the branch we leave no longer wake it.
 			this.bashJobs.suppressWakes();
-			this._removeQueuedBashJobNotices();
+			this._cancelBashWakeAuth();
 			// Switch leaf (with or without summary)
 			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			let summaryEntry: BranchSummaryEntry | undefined;
@@ -5841,6 +5908,7 @@ export class AgentSession {
 			if (this._branchSummaryAbortController === abortController) {
 				this._branchSummaryAbortController = undefined;
 			}
+			this._scheduleBashJobWake();
 			this._resolveIdleWaitIfIdle();
 		}
 	}

@@ -1,6 +1,7 @@
 /**
- * Tracks detached Bash executions for one AgentSession. The session binds the original result hook
- * to each admitted launch; this owner publishes only its guarded result and a separate status snapshot for the TUI.
+ * Owns detached Bash jobs for one AgentSession. An explicit model collection and the next
+ * model request can each read a guarded outcome, but only the first delivery consumes
+ * its automatic report. Host inspection and TUI status do not consume it.
  */
 import { randomUUID } from "node:crypto";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -8,6 +9,7 @@ import { type Static, Type } from "typebox";
 import { stripAnsi } from "../../utils/ansi.ts";
 import { sanitizeBinaryOutput } from "../../utils/shell.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import type { CustomMessage } from "../messages.ts";
 import { bashJobReceiptSchema, bashOutputSchema, type ShellEnd, type ShellSettlement } from "./bash.ts";
 import { truncateTail } from "./truncate.ts";
 
@@ -59,7 +61,17 @@ interface SettledJob extends JobIdentity {
 	status: ShellEnd;
 	endedAt: number;
 	result: AgentToolResult<unknown>;
+	unread?: UnreadOutcome;
 }
+
+type ModelCallAuthority = Pick<LaunchAuthority, "callId" | "runSignal">;
+type WakeAuthority = { generation: number; runSignal: AbortSignal };
+type UnreadOutcome = WakeAuthority & { wakeAttempted: boolean };
+
+type TerminalCollection = { job: SettledJob; runSignal: AbortSignal; signal: AbortSignal | undefined };
+type CollectionHandoff = "transcript" | "nested";
+
+type ToolReceipt = { callId: string } & ({ kind: "launch" } | { kind: "collection"; terminal?: TerminalCollection });
 
 function runningReceipt(jobId: string): AgentToolResult<undefined> {
 	const structuredContent: Static<typeof bashJobReceiptSchema> = { job_id: jobId, status: "running" };
@@ -89,9 +101,18 @@ export function bashJobStatus(status: JobStatus): string {
 	}
 }
 
-type SubmitCompletion = (jobId: string, text: string, mayAdmit: () => boolean) => void;
+function completionNotice(job: SettledJob): CustomMessage<{ job_id: string }> {
+	return {
+		role: "custom",
+		customType: "bash-job-complete",
+		display: true,
+		content: completionText(job),
+		details: { job_id: job.id },
+		timestamp: Date.now(),
+	};
+}
 
-function completionText(id: string, status: ShellEnd, result: AgentToolResult<unknown>): string {
+function completionText({ id, status, result }: SettledJob): string {
 	const heading = `Bash job ${id}: ${bashJobStatus(status)}.`;
 	// Use only the model-facing text after guarding. It already includes any allowed spill reference.
 	const text = result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
@@ -111,22 +132,26 @@ function completionText(id: string, status: ShellEnd, result: AgentToolResult<un
 export class BashJobs {
 	private readonly jobs = new Map<string, RunningJob | SettledJob>();
 	private readonly launches = new WeakMap<object, LaunchAuthority>();
-	private readonly toolResults = new WeakMap<
-		AgentToolResult<unknown>,
-		{ callId: string; kind: "launch" | "collection" }
-	>();
+	private readonly modelCollections = new WeakMap<object, ModelCallAuthority>();
+	private readonly toolResults = new WeakMap<AgentToolResult<unknown>, ToolReceipt>();
+	private readonly finalizedCollections = new Map<string, TerminalCollection & { handoff: CollectionHandoff }>();
 	private readonly listeners = new Set<() => void>();
-	private readonly submitCompletion: SubmitCompletion;
+	private readonly onUnread: () => void;
 	private admission: "open" | "paused" | "closed" = "open";
 	private wakeGeneration = 0;
 
-	constructor(submitCompletion: SubmitCompletion) {
-		this.submitCompletion = submitCompletion;
+	constructor(onUnread: () => void) {
+		this.onUnread = onUnread;
 	}
 
 	/** The model tool pipeline validates and rewrites this object before handing the same object to Bash. */
 	authorize(args: object, authority: LaunchAuthority): void {
 		this.launches.set(args, authority);
+	}
+
+	/** Only a stock collector reached through the model tool pipeline can consume an automatic report. */
+	authorizeCollection(args: object, authority: ModelCallAuthority): void {
+		this.modelCollections.set(args, authority);
 	}
 
 	start(
@@ -149,9 +174,8 @@ export class BashJobs {
 			);
 		}
 		const id = randomUUID();
-		const generation = this.wakeGeneration;
 		const { runSignal, guard } = authority;
-		const mayAdmit = () => this.admission === "open" && generation === this.wakeGeneration && !runSignal.aborted;
+		const wake: WakeAuthority = { generation: this.wakeGeneration, runSignal };
 		const job: RunningJob = {
 			kind: "running",
 			id,
@@ -160,7 +184,7 @@ export class BashJobs {
 			controller: new AbortController(),
 			waiters: new Set(),
 			// Reserve the record and store its join before a custom backend can run.
-			done: Promise.resolve().then(() => this.run(job, guard, execute, mayAdmit)),
+			done: Promise.resolve().then(() => this.run(job, guard, execute, wake)),
 		};
 		const receipt = runningReceipt(id);
 		this.toolResults.set(receipt, { callId, kind: "launch" });
@@ -170,11 +194,28 @@ export class BashJobs {
 	}
 
 	/** Identify the exact result the stock tool returned, even if a hook registered a replacement tool. */
-	takeToolResultKind(callId: string, result: AgentToolResult<unknown>): "launch" | "collection" | undefined {
+	takeToolReceipt(callId: string, result: AgentToolResult<unknown>): ToolReceipt | undefined {
 		const entry = this.toolResults.get(result);
 		if (entry?.callId !== callId) return undefined;
 		this.toolResults.delete(result);
-		return entry.kind;
+		return entry;
+	}
+
+	finalizeCollection(callId: string, handoff: CollectionHandoff, terminal: TerminalCollection): void {
+		this.finalizedCollections.set(callId, { ...terminal, handoff });
+	}
+
+	/** The transcript may commit a result after abort; an aborted nested caller does not receive it. */
+	acknowledgeCollection(callId: string, handoff: CollectionHandoff): void {
+		const collection = this.finalizedCollections.get(callId);
+		if (collection?.handoff !== handoff) return;
+		this.finalizedCollections.delete(callId);
+		const { job, runSignal, signal } = collection;
+		if (handoff === "transcript" || (!runSignal.aborted && !signal?.aborted)) delete job.unread;
+	}
+
+	clearFinalizedCollections(): void {
+		this.finalizedCollections.clear();
 	}
 
 	get runningCount(): number {
@@ -193,6 +234,50 @@ export class BashJobs {
 	subscribe(listener: () => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
+	}
+
+	hasUnread(): boolean {
+		return !this.unreadJobs().next().done;
+	}
+
+	hasWakeCandidate(): boolean {
+		for (const { unread } of this.unreadJobs()) {
+			if (!unread.wakeAttempted) return true;
+		}
+		return false;
+	}
+
+	/** Reserve one idle wake for this batch without claiming the reports it will deliver. */
+	beginWake(): CustomMessage | undefined {
+		let first: SettledJob | undefined;
+		for (const { job, unread } of this.unreadJobs()) {
+			if (!unread.wakeAttempted) first ??= job;
+			unread.wakeAttempted = true;
+		}
+		return first && completionNotice(first);
+	}
+
+	/** Claim the reports together at the next request, never while a tool batch might collect them. */
+	takeUnread(): CustomMessage[] {
+		const notices: CustomMessage[] = [];
+		for (const { job } of this.unreadJobs()) {
+			notices.push(completionNotice(job));
+			delete job.unread;
+		}
+		return notices;
+	}
+
+	private *unreadJobs(): Generator<{ job: SettledJob; unread: UnreadOutcome }, void> {
+		if (this.admission !== "open") return;
+		for (const job of this.jobs.values()) {
+			if (job.kind !== "settled") continue;
+			const { unread } = job;
+			if (unread && this.canWake(unread)) yield { job, unread };
+		}
+	}
+
+	private canWake({ generation, runSignal }: WakeAuthority): boolean {
+		return this.admission === "open" && generation === this.wakeGeneration && !runSignal.aborted;
 	}
 
 	/** Leave the jobs collectible, but no longer let their original branch wake the model. */
@@ -220,6 +305,7 @@ export class BashJobs {
 			for (const waiter of job.waiters) waiter(jobError("The Bash job's session was disposed."));
 		}
 		this.jobs.clear();
+		this.clearFinalizedCollections();
 	}
 
 	/** Flush against the old guards on reload without letting any cleanup completion wake a new run. */
@@ -244,13 +330,30 @@ export class BashJobs {
 		input: Static<typeof bashJobInputSchema>,
 		signal: AbortSignal | undefined,
 	): Promise<AgentToolResult<unknown>> {
+		const authority = this.modelCollections.get(input);
+		this.modelCollections.delete(input);
+		const collected = await this.read(input, signal);
 		// The collection call's own result hooks must not mutate the retained outcome.
-		const result = structuredClone(await this.collect(input, signal));
-		this.toolResults.set(result, { callId, kind: "collection" });
+		const result = structuredClone(collected);
+		const job = this.jobs.get(input.job_id);
+		// A running receipt can race with settlement. Attach acknowledgement only to the exact terminal
+		// result of a model collection, then let its successful guarded handoff consume the report.
+		const terminal =
+			authority?.callId === callId && job?.kind === "settled" && job.result === collected
+				? { job, runSignal: authority.runSignal, signal }
+				: undefined;
+		this.toolResults.set(result, { callId, kind: "collection", terminal });
 		return result;
 	}
 
 	async collect(
+		input: Static<typeof bashJobInputSchema>,
+		signal: AbortSignal | undefined,
+	): Promise<AgentToolResult<unknown>> {
+		return structuredClone(await this.read(input, signal));
+	}
+
+	private async read(
 		input: Static<typeof bashJobInputSchema>,
 		signal: AbortSignal | undefined,
 	): Promise<AgentToolResult<unknown>> {
@@ -291,7 +394,7 @@ export class BashJobs {
 		job: RunningJob,
 		guard: LaunchAuthority["guard"],
 		execute: (signal: AbortSignal) => Promise<ShellSettlement>,
-		mayAdmit: () => boolean,
+		wake: WakeAuthority,
 	): Promise<void> {
 		let status: ShellEnd;
 		let rawResult: AgentToolResult<unknown>;
@@ -312,17 +415,24 @@ export class BashJobs {
 			result = jobError("The Bash job result could not be guarded and was withheld.");
 		}
 		if (this.jobs.get(job.id) !== job) return;
-		const delivered = job.waiters.size > 0;
-		this.settle(job, status, result);
-		// Replacing the running record above makes this the only attempt, even if admission is uncertain.
-		if (!delivered && mayAdmit()) this.submitCompletion(job.id, completionText(job.id, status, result), mayAdmit);
+		this.settle(job, status, result, this.canWake(wake) ? wake : undefined);
 	}
 
-	private settle(job: RunningJob, status: ShellEnd, result: AgentToolResult<unknown>): void {
+	private settle(job: RunningJob, status: ShellEnd, result: AgentToolResult<unknown>, unread?: WakeAuthority): void {
 		const { id, command, startedAt } = job;
-		this.jobs.set(id, { kind: "settled", id, command, startedAt, status, result, endedAt: performance.now() });
+		this.jobs.set(id, {
+			kind: "settled",
+			id,
+			command,
+			startedAt,
+			status,
+			result,
+			endedAt: performance.now(),
+			unread: unread && { ...unread, wakeAttempted: false },
+		});
 		for (const waiter of job.waiters) waiter(result);
 		this.changed();
+		if (unread) this.onUnread();
 	}
 
 	private runningJobs(): RunningJob[] {

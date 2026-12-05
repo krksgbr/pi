@@ -172,13 +172,13 @@ bash_job({ action: "wait", job_id: id })
 bash_job({ action: "stop", job_id: id })
 ```
 
-The launch returns `{ job_id, status: "running" }`, meaning the job was accepted, not that it succeeded. If no caller is already waiting for the result, Pi normally receives the exit status and a short output tail as a follow-up. The tail uses the result after tool-result hooks have run and may include the path to Bash's saved full output.
+The launch returns `{ job_id, status: "running" }`, meaning the job was accepted, not that it succeeded. After the current tools return, Pi includes all unread results together when it assembles the agent's next request. Results that arrive after that point go into a later request. If the agent is idle, an unread result wakes it. If the run that launched the job was aborted, its result remains collectible but is not announced automatically. Each announcement includes the status and a short output tail after tool-result hooks have run, with the path to Bash's saved full output when available.
 
-Use the full ID in `bash_job` to wait for the result, stop the job, or retrieve it again if you need more output. A wait deadline (`wait_ms`, in milliseconds) hands control back without stopping the command. The Bash `timeout` is a command deadline in seconds.
+Use the full ID in `bash_job` to wait for the result, stop the job, or retrieve it again if you need more output. If the agent collects a finished result before Pi announces it, there is no separate announcement. A host reading the result through the SDK does not suppress delivery to the agent. A wait deadline (`wait_ms`, in milliseconds) that returns `running` neither stops the command nor suppresses its result. The Bash `timeout` is a command deadline in seconds.
 
 Open `/jobs` to see commands, status, and elapsed time, even while Pi is working. Use Up and Down to select a job, `x` to stop the selected running job, and Esc to close. The table shows no command output. The count above the editor disappears when no jobs are running.
 
-A live session keeps up to eight running jobs and 64 accepted jobs in total, including collected outcomes. These limits do not bound the size of Bash's full-output temp files. A new, resumed, or forked session does not inherit jobs. Switching branches or reloading drops completion notices that have not been delivered; the results remain collectible. `/reload` also stops running jobs. In one-shot print mode, collect the job before the session exits.
+A live session keeps up to eight running jobs and 64 accepted jobs in total, including collected outcomes. These limits do not bound the size of Bash's full-output temp files. A new, resumed, or forked session does not inherit jobs. Compacting the current conversation preserves pending results. Switching to another branch or reloading drops undelivered announcements; the results remain collectible. `/reload` also stops running jobs. In one-shot print mode, collect the job before the session exits.
 
 ### Enable codemode
 

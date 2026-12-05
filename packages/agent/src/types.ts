@@ -271,6 +271,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	prepareRequest?: PrepareRequest;
 
 	/**
+	 * Take ready host messages for a request the loop is already committed to making. Runs after
+	 * prepareRequest and after the preceding tool batch, without draining either user queue.
+	 * The loop emits and appends the messages before converting the transcript for the provider.
+	 */
+	takeRequestMessages?: () => AgentMessage[];
+	/**
 	 * Called after `turn_end` when the loop will continue, immediately before the next turn starts.
 	 * Return replacement context/model/thinking state or messages to append to affect that turn.
 	 * Return undefined to keep using the current context/config.

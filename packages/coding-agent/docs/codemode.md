@@ -81,7 +81,7 @@ store("check", job.job_id);
 return job;
 ```
 
-Pi normally receives a short completion result without another script. To wait for the result inside a script or retrieve it again, collect it explicitly. Omitting `wait_ms` waits for settlement, and cancelling this script only abandons the wait.
+Pi normally receives a short completion result without another script. If a model-launched script collects a finished result, that counts as delivery even if the script discards it. Return or print the information the agent needs. Omitting `wait_ms` waits for settlement, and cancelling a pending wait leaves the command running.
 
 ```js
 const id = load("check");

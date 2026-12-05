@@ -156,7 +156,7 @@ describe.skipIf(process.platform === "win32")("AgentSession background Bash jobs
 		expect(readFileSync(join(harness.tempDir, "launched"), "utf8")).toBe("once\n");
 	});
 
-	it("queues a native follow-up after outstanding work, not a steer; instant exit still has one receipt", async () => {
+	it("keeps one launch receipt even if the command exits before a sibling tool returns", async () => {
 		const held = Promise.withResolvers<void>();
 		const holdStarted = Promise.withResolvers<void>();
 		const harness = await setup({
@@ -184,19 +184,14 @@ describe.skipIf(process.platform === "win32")("AgentSession background Bash jobs
 				[fauxToolCall("hold", {}), fauxToolCall("bash", { command: "printf 'check passed'", background: true })],
 				{ stopReason: "toolUse" },
 			),
-			() => {
-				expect(jobNotices(harness)).toHaveLength(0);
-				return fauxAssistantMessage("finished current work");
-			},
-			() => {
-				expect(jobNotices(harness)).toHaveLength(1);
-				return fauxAssistantMessage("seen the follow-up");
-			},
+			fauxAssistantMessage("finished current work with the job result"),
 		]);
 		const prompt = harness.session.prompt("Start two calls");
 		try {
 			await holdStarted.promise;
-			await vi.waitFor(() => expect(harness.session.agent.hasQueuedMessages()).toBe(true));
+			const [job] = harness.session.bashJobs.rows();
+			await harness.session.bashJobs.collect({ action: "wait", job_id: job.id }, undefined);
+			expect(harness.session.agent.hasQueuedMessages()).toBe(false);
 			expect(jobNotices(harness)).toHaveLength(0);
 			expect(harness.faux.state.callCount).toBe(1);
 		} finally {
@@ -204,6 +199,8 @@ describe.skipIf(process.platform === "win32")("AgentSession background Bash jobs
 			await prompt;
 		}
 		await harness.session.waitForSettled();
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(jobNotices(harness)).toHaveLength(1);
 		expect(getMessageText(getToolResult(harness, "hold"))).toBe("finished");
 		const [notice] = jobNotices(harness).map(getMessageText);
 		expect(notice).toContain(`Bash job ${bashJobId(harness)}: Succeeded.`);
@@ -319,7 +316,7 @@ describe.skipIf(process.platform === "win32")("AgentSession background Bash jobs
 		}
 	});
 
-	it("lets host dispatch collect an existing job without skipping its result guards or waking the model", async () => {
+	it("lets host dispatch read jobs from another branch without skipping result guards", async () => {
 		let host: ExtensionAPI | undefined;
 		const harness = await setup({
 			extensionFactories: [
@@ -340,6 +337,7 @@ describe.skipIf(process.platform === "win32")("AgentSession background Bash jobs
 		harness.setResponses([call("bash", { command: jobCommand, background: true }), fauxAssistantMessage("done")]);
 		await harness.session.prompt("Start gated Bash");
 		const jobId = bashJobId(harness);
+		await harness.session.navigateTree({ rootSummary: "Unrelated next branch" });
 		const settled = harness.session.bashJobs.collect({ action: "wait", job_id: jobId }, undefined);
 		writeFileSync(join(harness.tempDir, "release"), "continue");
 		await settled;
@@ -619,9 +617,11 @@ describe.skipIf(process.platform === "win32")("AgentSession background Bash jobs
 		]);
 		await harness.session.prompt("Start gated Bash");
 		const [settled, running] = jobs.rows();
+		harness.appendResponses([fauxAssistantMessage("Prior result seen")]);
 		const collected = jobs.collect({ action: "wait", job_id: settled.id }, undefined);
 		writeFileSync(join(harness.tempDir, "release-old"), "continue");
 		const prior = await collected;
+		await harness.session.waitForSettled();
 		expect(getMessageText(prior)).toBe("guarded: prior");
 		const id = running.id;
 		await vi.waitFor(() => expect(existsSync(join(harness.tempDir, "launched"))).toBe(true));
@@ -636,8 +636,8 @@ describe.skipIf(process.platform === "win32")("AgentSession background Bash jobs
 		expect(getMessageText(await jobs.collect({ action: "wait", job_id: id }, undefined))).toMatch(
 			/^guarded: early-marker[\s\S]*Command aborted/,
 		);
-		expect(harness.faux.state.callCount).toBe(2);
-		expect(jobNotices(harness)).toEqual([]);
+		expect(harness.faux.state.callCount).toBe(3);
+		expect(jobNotices(harness)).toMatchObject([{ details: { job_id: settled.id } }]);
 	});
 
 	it("retains manually collectible work across a branch change without waking the new branch", async () => {
@@ -701,54 +701,56 @@ describe.skipIf(process.platform === "win32")("AgentSession background Bash jobs
 		expect(settled.structuredContent).toMatchObject({ exit_code: 7 });
 	});
 
-	it.each(["branch", "reload"] as const)("drops only queued Bash notices at the %s boundary", async (boundary) => {
-		const secondRun = Promise.withResolvers<void>();
-		const harness = await setup();
-		harness.setResponses([
-			call("bash", { command: jobCommand, background: true }),
-			fauxAssistantMessage("Done with launch"),
-			async (_context, options) => {
-				secondRun.resolve();
-				await new Promise<void>((resolve) =>
-					options?.signal?.addEventListener("abort", () => resolve(), { once: true }),
+	it.each(["branch", "reload"] as const)(
+		"drops unread Bash results but keeps ordinary input at the %s boundary",
+		async (boundary) => {
+			const secondRun = Promise.withResolvers<void>();
+			const harness = await setup();
+			harness.setResponses([
+				call("bash", { command: jobCommand, background: true }),
+				fauxAssistantMessage("Done with launch"),
+				async (_context, options) => {
+					secondRun.resolve();
+					await new Promise<void>((resolve) =>
+						options?.signal?.addEventListener("abort", () => resolve(), { once: true }),
+					);
+					return fauxAssistantMessage("interrupted");
+				},
+				fauxAssistantMessage("New turn"),
+				fauxAssistantMessage("Queued input handled"),
+				fauxAssistantMessage("Unexpected additional input"),
+			]);
+			await harness.session.prompt("Start gated Bash");
+			const id = bashJobId(harness);
+			const turn = harness.session.prompt("Remain busy until aborted");
+			await secondRun.promise;
+			try {
+				writeFileSync(join(harness.tempDir, "release"), "continue");
+				await harness.session.bashJobs.collect({ action: "wait", job_id: id }, undefined);
+				expect(harness.session.agent.peekQueuedMessages()).toEqual([]);
+				await harness.session.submitCustomMessage(
+					{ customType: "ordinary-input", content: "Keep the queued input", display: true, details: undefined },
+					{ triggerTurn: true, deliverAs: "followUp" },
 				);
-				return fauxAssistantMessage("interrupted");
-			},
-			fauxAssistantMessage("New turn"),
-			fauxAssistantMessage("Queued input handled"),
-			fauxAssistantMessage("Unexpected additional input"),
-		]);
-		await harness.session.prompt("Start gated Bash");
-		const id = bashJobId(harness);
-		const turn = harness.session.prompt("Remain busy until aborted");
-		await secondRun.promise;
-		try {
-			writeFileSync(join(harness.tempDir, "release"), "continue");
-			await vi.waitFor(() =>
-				expect(harness.session.agent.peekQueuedMessages()).toMatchObject([{ customType: "bash-job-complete" }]),
-			);
-			await harness.session.submitCustomMessage(
-				{ customType: "ordinary-input", content: "Keep the queued input", display: true, details: undefined },
-				{ triggerTurn: true, deliverAs: "followUp" },
-			);
-		} finally {
-			await harness.session.abort();
-			await turn;
-		}
-		expect(jobNotices(harness)).toEqual([]);
-		if (boundary === "branch") await harness.session.navigateTree({ rootSummary: "Unrelated destination branch" });
-		else await harness.session.reload();
-		await harness.session.prompt("Run after the boundary");
-		expect(jobNotices(harness)).toEqual([]);
-		expect(
-			harness.session.messages
-				.filter((message) => message.role === "custom" && message.customType === "ordinary-input")
-				.map(getMessageText),
-		).toEqual(["Keep the queued input"]);
-		expect(
-			(await harness.session.bashJobs.collect({ action: "wait", job_id: id }, undefined)).structuredContent,
-		).toMatchObject({ exit_code: 7 });
-	});
+			} finally {
+				await harness.session.abort();
+				await turn;
+			}
+			expect(jobNotices(harness)).toEqual([]);
+			if (boundary === "branch") await harness.session.navigateTree({ rootSummary: "Unrelated destination branch" });
+			else await harness.session.reload();
+			await harness.session.prompt("Run after the boundary");
+			expect(jobNotices(harness)).toEqual([]);
+			expect(
+				harness.session.messages
+					.filter((message) => message.role === "custom" && message.customType === "ordinary-input")
+					.map(getMessageText),
+			).toEqual(["Keep the queued input"]);
+			expect(
+				(await harness.session.bashJobs.collect({ action: "wait", job_id: id }, undefined)).structuredContent,
+			).toMatchObject({ exit_code: 7 });
+		},
+	);
 	it("does not wake an interrupted logical run or kill its detached work", async () => {
 		const firstCallFinished = Promise.withResolvers<void>();
 		const harness = await setup();
@@ -858,60 +860,6 @@ describe.skipIf(process.platform === "win32")("AgentSession background Bash jobs
 		writeFileSync(join(harness.tempDir, "release"), "continue");
 		expect((await collection).structuredContent).toMatchObject({ exit_code: 7 });
 		expect(guarded).toEqual(["unawaited/1"]);
-	});
-
-	it("retains jobs through compaction and admits a completion after compaction releases input", async () => {
-		const entered = Promise.withResolvers<void>();
-		const releaseCompaction = Promise.withResolvers<void>();
-		const harness = await setup({
-			settings: { compaction: { keepRecentTokens: 1, enabled: false } },
-			extensionFactories: [
-				(pi) => {
-					pi.on("session_before_compact", async ({ preparation }) => {
-						entered.resolve();
-						await releaseCompaction.promise;
-						return {
-							compaction: {
-								summary: "History compacted",
-								firstKeptEntryId: preparation.firstKeptEntryId,
-								tokensBefore: preparation.tokensBefore,
-							},
-						};
-					});
-				},
-			],
-		});
-		harness.setResponses([fauxAssistantMessage("Prior response")]);
-		await harness.session.prompt("Prior work");
-		harness.setResponses([
-			call("bash", { command: jobCommand, background: true }),
-			fauxAssistantMessage("Job running"),
-		]);
-		await harness.session.prompt("Start gated work");
-		const id = bashJobId(harness);
-		const noticed = Promise.withResolvers<void>();
-		harness.appendResponses([
-			() => {
-				noticed.resolve();
-				return fauxAssistantMessage("Seen after compaction");
-			},
-		]);
-		const compaction = harness.session.compact();
-		try {
-			await entered.promise;
-			writeFileSync(join(harness.tempDir, "release"), "continue");
-			await vi.waitFor(() => expect(harness.session.bashJobs.runningCount).toBe(0));
-			expect(jobNotices(harness)).toEqual([]);
-		} finally {
-			releaseCompaction.resolve();
-			await compaction;
-		}
-		await noticed.promise;
-		await harness.session.waitForSettled();
-		expect(jobNotices(harness)).toHaveLength(1);
-		expect(
-			(await harness.session.bashJobs.collect({ action: "wait", job_id: id }, undefined)).structuredContent,
-		).toMatchObject({ exit_code: 7 });
 	});
 
 	it("reports a signal termination without a fabricated exit code", async () => {

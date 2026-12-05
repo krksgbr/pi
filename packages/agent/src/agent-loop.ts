@@ -217,11 +217,9 @@ async function runLoop(
 			}
 
 			// Process prepared and queued messages before the next assistant response.
-			for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
-				await emit({ type: "message_start", message });
-				await emit({ type: "message_end", message });
-				currentContext.messages.push(message);
-				newMessages.push(message);
+			const turnMessages = declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages]);
+			if (turnMessages.length > 0) {
+				await appendRequestMessages(turnMessages, currentContext, newMessages, emit);
 			}
 			pendingMessages = [];
 
@@ -247,6 +245,12 @@ async function runLoop(
 				};
 			}
 
+			if (config.takeRequestMessages && !signal?.aborted) {
+				const requestMessages = config.takeRequestMessages();
+				if (requestMessages.length > 0) {
+					await appendRequestMessages(requestMessages, currentContext, newMessages, emit);
+				}
+			}
 			// Stream assistant response
 			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
 			newMessages.push(message);
@@ -329,6 +333,19 @@ async function runLoop(
 	await emit({ type: "agent_end", messages: newMessages });
 }
 
+async function appendRequestMessages(
+	messages: AgentMessage[],
+	context: AgentContext,
+	newMessages: AgentMessage[],
+	emit: AgentEventSink,
+): Promise<void> {
+	for (const message of messages) {
+		await emit({ type: "message_start", message });
+		await emit({ type: "message_end", message });
+		context.messages.push(message);
+		newMessages.push(message);
+	}
+}
 /**
  * Declare tool loadout changes to the model.
  *
