@@ -176,8 +176,8 @@ export interface PrepareRequestContext {
 	thinkingLevel: ThinkingLevel;
 }
 
-/** Replacement runtime state for the provider request being prepared. */
-export type AgentRequestUpdate = Omit<AgentLoopTurnUpdate, "messages">;
+/** Replacement runtime state and last-stage messages for the provider request being prepared. */
+export type AgentRequestUpdate = AgentLoopTurnUpdate;
 
 /**
  * Called immediately before every conversational provider request, including the first.
@@ -270,12 +270,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	prepareRequest?: PrepareRequest;
 
-	/**
-	 * Take ready host messages for a request the loop is already committed to making. Runs after
-	 * prepareRequest and after the preceding tool batch, without draining either user queue.
-	 * The loop emits and appends the messages before converting the transcript for the provider.
-	 */
-	takeRequestMessages?: () => AgentMessage[];
 	/**
 	 * Called after `turn_end` when the loop will continue, immediately before the next turn starts.
 	 * Return replacement context/model/thinking state or messages to append to affect that turn.

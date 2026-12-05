@@ -1,10 +1,11 @@
 import { constants } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
-import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
+import type { AgentToolResult, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
 import { spawn } from "child_process";
 import { type Static, Type } from "typebox";
 import { waitForChildProcess } from "../../utils/child-process.ts";
+import { normalizePath } from "../../utils/paths.ts";
 import {
 	getShellConfig,
 	getShellEnv,
@@ -15,7 +16,6 @@ import {
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-import type { BashJobs } from "./bash-jobs.ts";
 import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
 import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "./renderers/bash.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -44,21 +44,12 @@ const bashSchema = Type.Object({
 	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
 });
 
-const jobCapableBashSchema = Type.Object({
-	...bashSchema.properties,
-	background: Type.Optional(
-		Type.Boolean({ description: "Start a session-owned job and return its ID without waiting" }),
-	),
-});
-
-export const bashJobReceiptSchema = Type.Object({ job_id: Type.String(), status: Type.Literal("running") });
-
 export const bashToolSystemPromptContribution = {
 	snippet: "Execute bash commands (ls, grep, find, etc.)",
 	guidelines: ["You can inspect PI_* environment variables for current model and session details."],
 } as const;
 
-export type BashToolInput = Static<typeof jobCapableBashSchema>;
+export type BashToolInput = Static<typeof bashSchema>;
 
 /**
  * Result for programmatic callers such as codemode scripts. A non-zero exit code is an error result for the model, but scripts still resolve to this value.
@@ -177,9 +168,18 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 			let stoppedBeforeExit = false;
 			let exitedBeforeDeadlineAfterMs: number | undefined;
 			let timeoutHandle: NodeJS.Timeout | undefined;
+			const stopProcess = () => {
+				if (child.pid) killProcessTree(child.pid);
+				if (preferObservedExit) {
+					// An escaped descendant can keep writing after the shell's process group was killed.
+					// We own these readers, not that descendant: release them so stopping can settle.
+					child.stdout?.destroy();
+					child.stderr?.destroy();
+				}
+			};
 			const onAbort = () => {
 				stoppedBeforeExit = shellExitedAfterMs === undefined;
-				if (child.pid) killProcessTree(child.pid);
+				stopProcess();
 			};
 
 			try {
@@ -191,7 +191,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 						exitedBeforeDeadlineAfterMs = shellExitedAfterMs;
 						// Also when the shell already exited: on Unix the group kill still reaches background
 						// processes holding the pipes. Windows cannot find them once the shell pid is gone.
-						if (child.pid) killProcessTree(child.pid);
+						stopProcess();
 					}, timeoutMs);
 				}
 				// Stream stdout and stderr.
@@ -244,7 +244,8 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
  * standard local shell behavior while wrapping or rewriting commands.
  */
 export function createLocalBashOperations(options?: { shellPath?: string }): BashOperations {
-	return createLocalShellOperations("bash", () => getShellConfig(options?.shellPath));
+	const shellPath = options?.shellPath;
+	return createLocalShellOperations("bash", () => getShellConfig(shellPath ? normalizePath(shellPath) : shellPath));
 }
 
 export interface BashSpawnContext {
@@ -312,12 +313,7 @@ export interface ShellToolConfig {
 	tempFilePrefix: string;
 }
 
-export function createShellToolDefinition(
-	cwd: string,
-	config: ShellToolConfig,
-	options?: BashToolOptions,
-	jobs?: BashJobs,
-): ToolDefinition<typeof bashSchema, BashToolDetails | undefined, BashRenderState> {
+function createShellExecutor(cwd: string, config: ShellToolConfig, options?: BashToolOptions) {
 	const ops = options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath });
 	const commandPrefix = options?.commandPrefix;
 	const exposeSessionEnvironment = options?.exposeSessionEnvironment ?? true;
@@ -475,7 +471,6 @@ export function createShellToolDefinition(
 			const wallTimeSeconds = Math.round((performance.now() - startedAt) / 100) / 10;
 			let spillReadError: string | undefined;
 			const fullOutput = await output.readFullOutput(STRUCTURED_OUTPUT_MAX_BYTES).catch((err: unknown) => {
-				if (!preferObservedExit) throw err;
 				// The process already exited. A failed spill read makes its output incomplete, not its exit unknown.
 				spillReadError = err instanceof Error ? err.message : String(err);
 				return output.readRetainedOutput(STRUCTURED_OUTPUT_MAX_BYTES);
@@ -514,37 +509,40 @@ export function createShellToolDefinition(
 		}
 	}
 
+	return ({ command, timeout }: BashToolInput, ctx?: ExtensionContext, preferObservedExit?: true) => {
+		if (preferObservedExit) resolveTimeoutMs(timeout);
+		const spawnContext = resolveSpawnContext(
+			commandPrefix ? `${commandPrefix}\n${command}` : command,
+			ctx?.cwd || cwd,
+			spawnHook,
+			exposeSessionEnvironment,
+			ctx,
+		);
+		return (signal: AbortSignal | undefined, onUpdate?: AgentToolUpdateCallback<BashToolDetails | undefined>) =>
+			runShell(spawnContext, timeout, signal, onUpdate, preferObservedExit);
+	};
+}
+
+export function createShellToolDefinition(
+	cwd: string,
+	config: ShellToolConfig,
+	options?: BashToolOptions,
+): ToolDefinition<typeof bashSchema, BashToolDetails | undefined, BashRenderState> {
+	const prepare = createShellExecutor(cwd, config, options);
 	return {
 		name: config.name,
 		label: config.label,
 		description: shellToolDescription(config.shellName),
 		promptSnippet: config.promptSnippet,
-		promptGuidelines: exposeSessionEnvironment && config.promptGuidelines ? [...config.promptGuidelines] : undefined,
+		promptGuidelines:
+			(options?.exposeSessionEnvironment ?? true) && config.promptGuidelines
+				? [...config.promptGuidelines]
+				: undefined,
 		parameters: bashSchema,
 		outputSchema: bashOutputSchema,
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
-		async execute(toolCallId, args: BashToolInput, signal, onUpdate, ctx) {
-			const { command, timeout, background } = args;
-			const detached = config.name === "bash" && background === true;
-			if (detached) {
-				if (!jobs)
-					throw new Error("Background Bash is not available here. Omit background to run in the foreground.");
-				if (signal?.aborted) throw new Error("Operation aborted");
-				resolveTimeoutMs(timeout);
-			}
-			const resolvedCommand = commandPrefix ? `${commandPrefix}\n${command}` : command;
-			const spawnContext = resolveSpawnContext(
-				resolvedCommand,
-				ctx?.cwd || cwd,
-				spawnHook,
-				exposeSessionEnvironment,
-				ctx,
-			);
-			if (detached && jobs)
-				return jobs.start(toolCallId, args, signal, (jobSignal) =>
-					runShell(spawnContext, timeout, jobSignal, undefined, true),
-				);
-			const settlement = await runShell(spawnContext, timeout, signal, onUpdate);
+		async execute(_id, args, signal, onUpdate, ctx) {
+			const settlement = await prepare(args, ctx)(signal, onUpdate);
 			if (settlement.end.kind !== "exited") throw settlement.foregroundError;
 			return settlement.result;
 		},
@@ -587,28 +585,14 @@ export function createBashToolDefinition(
 	return createShellToolDefinition(cwd, bashToolConfig, options);
 }
 
-export function createJobCapableBashToolDefinition(
-	cwd: string,
-	options: BashToolOptions,
-	jobs: BashJobs,
-): ToolDefinition<typeof jobCapableBashSchema, BashToolDetails | undefined, BashRenderState> {
-	const definition = createShellToolDefinition(cwd, bashToolConfig, options, jobs);
-	return {
-		...definition,
-		description: `${definition.description} Set background: true for noninteractive work you can overlap with another task. Returns a job ID; Pi delivers a bounded result when the job finishes.`,
-		parameters: jobCapableBashSchema,
-		outputSchema: Type.Union([bashOutputSchema, bashJobReceiptSchema]),
-	};
-}
-
-/** The registry can enable jobs later, but do not advertise them while Bash has no collector. */
-export function foregroundBashDeclaration(tool: AgentTool): AgentTool {
-	return {
-		...tool,
-		description: shellToolDescription("bash"),
-		parameters: bashSchema,
-		outputSchema: bashOutputSchema,
-	};
+/**
+ * Prepare native Bash before handing its execution to another owner. Capture cwd, shell settings,
+ * and session metadata now; the returned runner only needs the owner's cancellation signal.
+ * It reports the real exit or interruption, without converting signals to numeric exit codes.
+ */
+export function createBashExecution(cwd: string, options?: BashToolOptions) {
+	const prepare = createShellExecutor(cwd, bashToolConfig, options);
+	return (args: BashToolInput, ctx: ExtensionContext) => prepare(args, ctx, true);
 }
 
 export function createBashTool(cwd: string, options?: BashToolOptions): TypeBoxAgentTool<typeof bashSchema> {

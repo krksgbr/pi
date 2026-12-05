@@ -153,7 +153,6 @@ import { createChatViewport } from "./chat-viewport.ts";
 import { ArminComponent } from "./components/armin.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
-import { BASH_JOBS_WIDGET, BashJobsView, createBashJobsWidget } from "./components/bash-jobs.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
 import { ChatLog } from "./components/chat-log.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
@@ -2374,7 +2373,6 @@ export class InteractiveMode {
 		this.programStatus.reset();
 		this.programResume?.report();
 		this.applyRuntimeSettings();
-		this.bindBashJobsWidget();
 
 		if (options.renderBeforeBind) {
 			this.renderCurrentSessionState();
@@ -2554,6 +2552,10 @@ export class InteractiveMode {
 			isIdle: () => this.session.isIdle,
 			isProjectTrusted: () => this.settingsManager.isProjectTrusted(),
 			signal: this.session.agent.signal,
+			runtimeSignal: extensionRunner.signal,
+			get branchSignal() {
+				return extensionRunner.branchSignal;
+			},
 			get runSignal() {
 				return extensionRunner.createContext().runSignal;
 			},
@@ -2693,13 +2695,6 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
-	private bindBashJobsWidget(): void {
-		const jobs = this.session.bashJobs;
-		this.setExtensionWidget(BASH_JOBS_WIDGET, (ui) => createBashJobsWidget(jobs, () => ui.requestRender()), {
-			placement: "aboveEditor",
-		});
-	}
-
 	/**
 	 * Set an extension widget (string array or custom component).
 	 */
@@ -2758,11 +2753,13 @@ export class InteractiveMode {
 	}
 
 	private resetExtensionUI(): void {
-		const wasShowingDialog = this.extensionDialogs.length > 0 || this.activeSelectorToken !== undefined;
-		this.disposeActiveSelector();
-		for (const dialog of this.extensionDialogs) dialog.component.dispose?.();
-		this.extensionDialogs = [];
-		if (wasShowingDialog) this.showTopExtensionDialog();
+		if (this.extensionDialogs.length > 0) {
+			for (const dialog of this.extensionDialogs) {
+				dialog.component.dispose?.();
+			}
+			this.extensionDialogs = [];
+			this.showTopExtensionDialog();
+		}
 		// Reload and session switches replace every extension without calling done(): remove their overlays,
 		// newest first, the same way done() does, but leave the promises pending as for inline dialogs.
 		for (const removeOverlay of [...this.extensionOverlays.values()].reverse()) removeOverlay();
@@ -3573,20 +3570,6 @@ export class InteractiveMode {
 			if (text === "/session") {
 				this.handleSessionCommand();
 				this.editor.setText("");
-				return;
-			}
-			if (text === "/jobs") {
-				this.editor.setText("");
-				this.showSelector((done) => {
-					const view = new BashJobsView(
-						this.session.bashJobs,
-						this.keybindings,
-						() => this.ui.requestRender(),
-						() => this.ui.terminal.rows,
-						done,
-					);
-					return { component: view, focus: view, dispose: () => view.dispose() };
-				});
 				return;
 			}
 			if (text === "/changelog") {
@@ -7011,8 +6994,6 @@ export class InteractiveMode {
 				dismissReloadBox(previousEditor as Component);
 			}
 			this.showError(`Reload failed: ${error instanceof Error ? error.message : String(error)}`);
-		} finally {
-			this.bindBashJobsWidget();
 		}
 	}
 
@@ -7609,7 +7590,6 @@ export class InteractiveMode {
 
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
 		this.disposeActiveSelector();
-		this.setExtensionWidget(BASH_JOBS_WIDGET, undefined);
 		if (this.settingsManager.getShowTerminalProgress()) {
 			this.ui.terminal.setProgress(false);
 		}

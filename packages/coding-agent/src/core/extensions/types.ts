@@ -383,6 +383,10 @@ export interface ExtensionContext {
 	isProjectTrusted(): boolean;
 	/** The current agent execution signal, or undefined after that execution finishes. */
 	signal: AbortSignal | undefined;
+	/** Aborted when this extension runtime is invalidated, including bare session disposal. */
+	readonly runtimeSignal: AbortSignal;
+	/** Capture this signal to invalidate work on a committed tree navigation, not on compaction. */
+	readonly branchSignal: AbortSignal;
 	/**
 	 * Logical run cancellation, including recovery and awaited agent_settled handlers.
 	 * Capture this signal when queued work must remain cancellable after a tool returns.
@@ -420,6 +424,21 @@ export interface ExecuteToolOptions {
  * created with `createBashTool()` and run in a plain `Agent` or called directly, gets no context.
  */
 export interface ExtensionToolContext extends ExtensionContext {
+	/** The run that issued this call (or its root), absent for direct host dispatch. */
+	readonly modelRunSignal: AbortSignal | undefined;
+	/**
+	 * Run result hooks for this call using its original identity and validated input. May outlive
+	 * execute(), but not the extension runtime. A hook failure withholds the result and throws
+	 * a safe diagnostic. Replacing content also removes stale output metadata.
+	 */
+	guardResult(result: AgentToolResult<unknown>): Promise<AgentToolResult<unknown>>;
+	/**
+	 * Mark a guarded result, or a data-free receipt for a result guarded separately, before returning
+	 * it from execute(). Pi does not run the result hooks again on this exact object. `onDelivered`,
+	 * if supplied, runs after transcript persistence or successful return to a live nested model caller.
+	 * Direct host dispatch never acknowledges model delivery.
+	 */
+	preparedResult<T>(result: AgentToolResult<T>, onDelivered?: () => void): AgentToolResult<T>;
 	/** Tools {@link executeTool} can call. */
 	readonly tools: readonly AgentTool[];
 	/**
@@ -686,6 +705,8 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	 * activated by naming it in `--tools` or the `defaultTools` setting, or with `setActiveTools()`.
 	 */
 	defaultActive?: boolean;
+	/** Decorate an existing stock tool only; ordinary extension and SDK replacements take precedence. */
+	overrideBuiltinOnly?: true;
 
 	/**
 	 * Adjust how the loadout is presented to the model while this tool is active. Called whenever
@@ -968,6 +989,22 @@ export interface ContextWithSystemEvent {
 	messages: AgentMessage[];
 }
 
+/** Collect persistent custom messages for the next prepared conversational request. */
+export interface RequestMessagesEvent {
+	type: "request_messages";
+}
+
+export type CustomMessageInput<T = unknown> = Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">;
+
+export interface RequestMessage extends CustomMessageInput {
+	/** Acknowledge this exact notice only after it has been added to session history. */
+	onPersisted?: () => void;
+}
+
+/** An idle cue is visible to before_agent_start but never enters history or a provider request. */
+export type SubmitMessageOptions =
+	| { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn"; idleCue?: never }
+	| { triggerTurn: true; deliverAs?: never; idleCue: () => boolean };
 /** Fired before a provider request is sent. Can replace the payload. */
 export interface BeforeProviderRequestEvent {
 	type: "before_provider_request";
@@ -1519,6 +1556,7 @@ export type ExtensionEvent =
 	| SessionEvent
 	| ContextEvent
 	| ContextWithSystemEvent
+	| RequestMessagesEvent
 	| CacheWarmingDecisionEvent
 	| BeforeProviderRequestEvent
 	| BeforeProviderHeadersEvent
@@ -1765,6 +1803,11 @@ export interface ExtensionAPI {
 	on(event: "session_tree", handler: ExtensionHandler<SessionTreeEvent>): () => void;
 	on(event: "context", handler: ExtensionHandler<ContextEvent, ContextEventResult>): () => void;
 	on(event: "context_with_system", handler: ExtensionHandler<ContextWithSystemEvent, ContextEventResult>): () => void;
+	/** Synchronous; pulled after request preparation, after tool results and queued input. */
+	on(
+		event: "request_messages",
+		handler: (event: RequestMessagesEvent, ctx: ExtensionContext) => readonly RequestMessage[] | undefined,
+	): () => void;
 	on(
 		event: "cache_warming_decision",
 		handler: ExtensionHandler<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult>,
@@ -1881,7 +1924,7 @@ export interface ExtensionAPI {
 	/** Resolve on native input admission, without awaiting the triggered execution. */
 	submitMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+		options?: SubmitMessageOptions,
 	): Promise<void>;
 
 	/**
@@ -2234,7 +2277,7 @@ export interface ExtensionShortcut {
 	extensionPath: string;
 }
 
-type HandlerFn = (...args: unknown[]) => Promise<unknown>;
+type HandlerFn = (...args: unknown[]) => unknown;
 
 export type ContextTransitionCancellationSource =
 	| "user"
@@ -2326,6 +2369,8 @@ export type ToolInfo = Pick<
 	"name" | "description" | "parameters" | "outputSchema" | "promptGuidelines" | "reachesTools"
 > & {
 	exposure: ToolExposure;
+	/** True if the current loadout declares this tool to the model, not just to nested calls. */
+	declared?: boolean;
 	namespace?: ToolNamespace;
 	annotations?: ToolAnnotations;
 	sourceInfo: SourceInfo;

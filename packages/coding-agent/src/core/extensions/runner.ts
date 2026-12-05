@@ -15,6 +15,7 @@ import { type Theme, theme } from "../../modes/interactive/theme/theme.ts";
 import type { CacheWarmingAction } from "../cache-warmer.ts";
 import type { ResourceDiagnostic } from "../diagnostics.ts";
 import type { KeybindingsConfig } from "../keybindings.ts";
+import type { CustomMessage } from "../messages.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
 import type { SessionManager } from "../session-manager.ts";
@@ -73,6 +74,8 @@ import type {
 	RegisteredCommand,
 	RegisteredTool,
 	ReplacedSessionContext,
+	RequestMessage,
+	RequestMessagesEvent,
 	ResolvedCommand,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
@@ -189,6 +192,7 @@ type RunnerEmitEvent = Exclude<
 	| UserBashEvent
 	| ContextEvent
 	| ContextWithSystemEvent
+	| RequestMessagesEvent
 	| CacheWarmingDecisionEvent
 	| BeforeProviderRequestEvent
 	| BeforeProviderHeadersEvent
@@ -369,6 +373,7 @@ export class ExtensionRunner {
 	private sessionManager: SessionManager;
 	private modelRegistry: ModelRegistry;
 	private errorListeners: Set<ExtensionErrorListener> = new Set();
+	private readonly requestMessageReceipts = new WeakMap<CustomMessage, () => void>();
 	private getModel: () => Model<any> | undefined = () => undefined;
 	private getScopedModels: () => readonly ScopedModel[] = () => [];
 	private isIdleFn: () => boolean = () => true;
@@ -399,6 +404,17 @@ export class ExtensionRunner {
 	private commandDiagnostics: ResourceDiagnostic[] = [];
 	private staleMessage: string | undefined;
 	private readonly lifetime = new AbortController();
+	private branchLifetime = new AbortController();
+
+	get branchSignal(): AbortSignal {
+		return this.branchLifetime.signal;
+	}
+
+	commitBranchChange(): void {
+		const previous = this.branchLifetime;
+		this.branchLifetime = new AbortController();
+		previous.abort();
+	}
 
 	/** Aborted when this runner is invalidated; pending input must not outlive it. */
 	get signal(): AbortSignal {
@@ -655,12 +671,13 @@ export class ExtensionRunner {
 		return this.extensions.map((e) => e.path);
 	}
 
-	/** Get all registered tools from all extensions (first registration per name wins). */
+	/** Resolve tools in extension order, preferring ordinary overrides over stock-only ones. */
 	getAllRegisteredTools(): RegisteredTool[] {
 		const toolsByName = new Map<string, RegisteredTool>();
 		for (const ext of this.extensions) {
 			for (const tool of ext.tools.values()) {
-				if (!toolsByName.has(tool.definition.name)) {
+				const current = toolsByName.get(tool.definition.name);
+				if (!current || (current.definition.overrideBuiltinOnly && !tool.definition.overrideBuiltinOnly)) {
 					toolsByName.set(tool.definition.name, tool);
 				}
 			}
@@ -670,13 +687,7 @@ export class ExtensionRunner {
 
 	/** Get a tool definition by name. Returns undefined if not found. */
 	getToolDefinition(toolName: string): RegisteredTool["definition"] | undefined {
-		for (const ext of this.extensions) {
-			const tool = ext.tools.get(toolName);
-			if (tool) {
-				return tool.definition;
-			}
-		}
-		return undefined;
+		return this.getAllRegisteredTools().find(({ definition }) => definition.name === toolName)?.definition;
 	}
 
 	getFlags(): Map<string, ExtensionFlag> {
@@ -984,6 +995,10 @@ export class ExtensionRunner {
 				runner.assertActive();
 				return runner.getSignalFn();
 			},
+			runtimeSignal: runner.signal,
+			get branchSignal() {
+				return runner.branchSignal;
+			},
 			get runSignal() {
 				runner.assertActive();
 				return runner.getRunSignalFn();
@@ -1017,18 +1032,31 @@ export class ExtensionRunner {
 
 	/**
 	 * Create the context for executing the tool call `toolCallId`: the extension context plus
-	 * `tools` and `executeTool()`. `signal` is the default cancellation for nested calls.
-	 * `modelRunSignal` identifies the logical run that authorized the root call, independent of
-	 * a nested caller's own cancellation signal. Host dispatch does not issue this authority.
+	 * `tools` and `executeTool()`. `signal` is the default signal of nested calls.
 	 */
 	createToolContext(
 		toolCallId: string,
 		signal: AbortSignal | undefined,
-		modelRunSignal?: AbortSignal,
+		call?: Pick<ExtensionToolContext, "modelRunSignal" | "guardResult" | "preparedResult">,
 	): ExtensionToolContext {
 		const runner = this;
 		// createContext() returns a fresh object, so adding properties does not affect other contexts.
 		return Object.defineProperties(this.createContext() as ExtensionToolContext, {
+			modelRunSignal: { value: call?.modelRunSignal },
+			guardResult: {
+				value:
+					call?.guardResult ??
+					(() => {
+						throw new Error("No bound tool result hooks in this context");
+					}),
+			},
+			preparedResult: {
+				value:
+					call?.preparedResult ??
+					(() => {
+						throw new Error("No bound tool result handoff in this context");
+					}),
+			},
 			tools: {
 				get() {
 					runner.assertActive();
@@ -1053,7 +1081,7 @@ export class ExtensionRunner {
 						name,
 						args,
 						{ ...options, signal: options.signal ?? signal },
-						modelRunSignal,
+						call?.modelRunSignal,
 					);
 				},
 			},
@@ -1271,6 +1299,32 @@ export class ExtensionRunner {
 		return modified ? currentMessage : undefined;
 	}
 
+	pullRequestMessages(): CustomMessage[] {
+		const ctx = this.createContext();
+		const event: RequestMessagesEvent = { type: "request_messages" };
+		const messages: CustomMessage[] = [];
+		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {
+			for (const handler of handlers) {
+				try {
+					const drafts = handler(event, ctx) as readonly RequestMessage[] | undefined;
+					for (const { onPersisted, ...draft } of drafts ?? []) {
+						const message: CustomMessage = { ...draft, role: "custom", timestamp: Date.now() };
+						if (onPersisted) this.requestMessageReceipts.set(message, onPersisted);
+						messages.push(message);
+					}
+				} catch (error) {
+					this.emitError({ extensionPath: ext.path, event: event.type, error: String(error) });
+				}
+			}
+		}
+		return messages;
+	}
+
+	takeRequestMessageReceipt(message: CustomMessage): (() => void) | undefined {
+		const receipt = this.requestMessageReceipts.get(message);
+		this.requestMessageReceipts.delete(message);
+		return receipt;
+	}
 	async emitToolResult(
 		event: ToolResultEvent,
 		mode: "ordinary" | "guarded" = "ordinary",
@@ -1290,8 +1344,7 @@ export class ExtensionRunner {
 						currentEvent.content = handlerResult.content;
 						// Structured content that is not replaced along with the content may no longer match it.
 						if (handlerResult.structuredContent === undefined) delete currentEvent.structuredContent;
-						// Old Bash details can contain the removed output or a path to the full, unredacted file.
-						if (mode === "guarded" && handlerResult.details === undefined) currentEvent.details = {};
+						if (mode === "guarded" && handlerResult.details === undefined) currentEvent.details = undefined;
 						modified = true;
 					}
 					if (handlerResult.details !== undefined) {
@@ -1312,7 +1365,7 @@ export class ExtensionRunner {
 					}
 				} catch (err) {
 					if (mode === "guarded") {
-						const error = "The Bash job result was withheld because an extension tool_result handler failed.";
+						const error = "The tool result was withheld because an extension tool_result handler failed.";
 						this.emitError({ extensionPath: ext.path, event: "tool_result", error });
 						throw new Error(error);
 					}

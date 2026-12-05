@@ -15,6 +15,8 @@ function createContext(tokens: number | null, compact = vi.fn()): ExtensionConte
 		isIdle: () => true,
 		isProjectTrusted: () => true,
 		signal: undefined,
+		runtimeSignal: new AbortController().signal,
+		branchSignal: new AbortController().signal,
 		runSignal: undefined,
 		abort: vi.fn(),
 		hasPendingMessages: () => false,

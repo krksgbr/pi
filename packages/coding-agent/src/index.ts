@@ -368,6 +368,8 @@ export {
 	type BashToolDetails,
 	type BashToolInput,
 	type BashToolOptions,
+	bashOutputSchema,
+	createBashExecution,
 	createBashToolDefinition,
 	createEditToolDefinition,
 	createFindToolDefinition,

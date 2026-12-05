@@ -222,53 +222,6 @@ describe("AgentSessionRuntime characterization", () => {
 		]);
 	});
 
-	it.skipIf(process.platform === "win32")(
-		"does not kill on a veto, then drains a job before replacing and reopening the same file",
-		async () => {
-			let veto = true;
-			const guards: string[] = [];
-			const { runtime, faux, tempDir } = await createRuntimeForTest((pi) => {
-				pi.on("session_before_switch", () => ({ cancel: veto }));
-				pi.on("tool_result", (event) => {
-					if (event.toolName === "bash") guards.push(event.toolCallId);
-				});
-				pi.on("session_shutdown", (event) => {
-					if (event.reason === "new") guards.push("shutdown");
-				});
-			});
-			const original = runtime.session;
-			faux.setResponses([
-				fauxAssistantMessage(
-					fauxToolCall(
-						"bash",
-						{ command: "echo $$ > launched-pid; sleep 60", background: true },
-						{ id: "old-job" },
-					),
-					{ stopReason: "toolUse" },
-				),
-				fauxAssistantMessage("done"),
-			]);
-			await original.prompt("Start gated Bash");
-			await vi.waitFor(() => expect(existsSync(join(tempDir, "launched-pid"))).toBe(true));
-			const pid = Number(readFileSync(join(tempDir, "launched-pid"), "utf8"));
-			const [job] = original.bashJobs.rows();
-			const originalFile = original.sessionFile!;
-			await expect(runtime.newSession()).resolves.toEqual({ cancelled: true });
-			expect(original.bashJobs.rows()).toMatchObject([{ id: job.id, status: { kind: "running" } }]);
-			expect(guards).toEqual([]);
-			veto = false;
-			await expect(runtime.newSession()).resolves.toEqual({ cancelled: false });
-			expect(guards).toEqual(["old-job", "shutdown"]);
-			expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
-			expect(runtime.session.bashJobs.rows()).toEqual([]);
-			await runtime.switchSession(originalFile);
-			expect(runtime.session.bashJobs.rows()).toEqual([]);
-			await expect(runtime.session.bashJobs.collect({ action: "wait", job_id: job.id }, undefined)).rejects.toThrow(
-				"Unknown Bash job ID",
-			);
-			expect(faux.state.callCount).toBe(2);
-		},
-	);
 	it("keeps a custom session directory across resume, new session and fork", async () => {
 		const cwd = join(tmpdir(), `pi-runtime-suite-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		const sessionDir = join(cwd, "custom-sessions");

@@ -107,6 +107,7 @@ import {
 	type ExtensionErrorListener,
 	type ExtensionMode,
 	ExtensionRunner,
+	type ExtensionToolContext,
 	type ExtensionUIContext,
 	type FailedTurnRecovery,
 	type InputSource,
@@ -127,12 +128,14 @@ import {
 	type ToolExposure,
 	type ToolInfo,
 	type ToolLoadout,
+	type ToolResultEvent,
 	type TreeNavigationOptions,
 	type TreeNavigationTarget,
 	type TreePreparation,
 	type TurnStartEvent,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
+import type { SubmitMessageOptions } from "./extensions/types.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
@@ -167,8 +170,7 @@ import {
 	normalizeBuildSystemPromptOptions,
 	type SystemPromptModel,
 } from "./system-prompt.ts";
-import { type BashOperations, createLocalBashOperations, foregroundBashDeclaration } from "./tools/bash.ts";
-import { BashJobs } from "./tools/bash-jobs.ts";
+import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool, wrapToolDefinition } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
@@ -342,7 +344,7 @@ export interface AgentSessionConfig {
 	modelRuntime: ModelRuntime;
 	/** Keeps the prompt cache entry of the last session request warm. */
 	cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
-	/** Initial active built-in tool names. Defaults to {@link DEFAULT_TOOL_NAMES}. */
+	/** Initial active built-in tool names. Default: [read, bash, edit, write] */
 	initialActiveToolNames?: string[];
 	/**
 	 * Whether the initial tools come from the `defaultTools` setting. When true, a resumed session
@@ -503,9 +505,6 @@ type ActiveContextTransition = {
 	};
 };
 
-// An idle wake gives before_agent_start a preview. The actual reports enter at the request boundary.
-type BashJobWake = { messageType: "bash-job"; message: CustomMessage };
-
 const isActiveContextTransitionState = (state: ContextTransitionLifecycleState): boolean =>
 	state.state === "requested" ||
 	state.state === "quiescing" ||
@@ -552,6 +551,7 @@ export class AgentSession {
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
 	private _inputAdmission: InputAdmission | undefined;
+	private readonly _pendingIdleAdmissions = new Set<AbortController>();
 	private _inputClosed = false;
 	private _nextInputAdmissionId = 0;
 
@@ -591,7 +591,6 @@ export class AgentSession {
 	// Bash execution state
 	private readonly _bashAbortControllers = new Set<AbortController>();
 	private _pendingBashMessages: BashExecutionMessage[] = [];
-	private _bashWakeAuth?: AbortController;
 
 	// Extension system
 	private _extensionRunner!: ExtensionRunner;
@@ -646,12 +645,20 @@ export class AgentSession {
 	private _modelRuntime: ModelRuntime;
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
 
-	readonly bashJobs = new BashJobs(() => this._scheduleBashJobWake());
-
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
 	/** Created on the first `ctx.executeTool()` call. */
 	private _nestedToolCalls: NestedToolCallRunner | undefined;
+	// The validated arguments object is unique to one pipeline, even when callers reuse IDs.
+	private readonly _toolOrigins = new WeakMap<object, { parentToolCallId?: string; modelRunSignal?: AbortSignal }>();
+	private readonly _preparedToolResults = new WeakMap<
+		AgentToolResult<unknown>,
+		{ id: string; onDelivered?: () => void }
+	>();
+	private readonly _pendingToolDeliveries = new Map<
+		string,
+		{ content: ToolResultMessage["content"]; onDelivered: () => void }
+	>();
 	/** Declared tools whose declarations requests leave out, from `prepareLoadout` hooks. */
 	private _hiddenDeclarations: ReadonlySet<string> = new Set();
 	private _toolDefinitions: Map<string, ToolDefinitionEntry> = new Map();
@@ -694,13 +701,6 @@ export class AgentSession {
 		this._installAgentToolHooks();
 		this._installAgentNextTurnRefresh();
 		this._installAgentRequestProjection();
-		const previousTakeRequestMessages = this.agent.takeRequestMessages;
-		this.agent.takeRequestMessages = () => {
-			const messages = previousTakeRequestMessages?.() ?? [];
-			if (this._inputClosed || this._agentRunAbortRequested) return messages;
-			const notices = this.bashJobs.takeUnread();
-			return messages.length === 0 ? notices : [...messages, ...notices];
-		};
 		this._installAgentBoundaryHooks();
 		this._installHiddenDeclarationsProjection();
 		this._installAgentForcedPromptProjection();
@@ -889,97 +889,30 @@ export class AgentSession {
 
 	/** `tool_call` handlers. `parentToolCallId` is set for calls another tool made. */
 	private async _beforeToolCall(
-		{ toolCall, args, assistantMessage }: BeforeToolCallContext,
-		runSignal: AbortSignal | undefined,
+		{ toolCall, args }: BeforeToolCallContext,
+		modelRunSignal: AbortSignal | undefined,
 		parentToolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
 		const runner = this._extensionRunner;
 		const input = args as Record<string, unknown>;
-		let beforeResult: BeforeToolCallResult | undefined;
 		try {
-			if (runner.hasHandlers("tool_call")) {
-				beforeResult = await runner.emitToolCall({
-					type: "tool_call",
-					toolName: toolCall.name,
-					toolCallId: toolCall.id,
-					...(parentToolCallId ? { parentToolCallId } : {}),
-					input,
-				});
+			const decision = runner.hasHandlers("tool_call")
+				? await runner.emitToolCall({
+						type: "tool_call",
+						toolName: toolCall.name,
+						toolCallId: toolCall.id,
+						parentToolCallId,
+						input,
+					})
+				: undefined;
+			if (!decision?.block && args !== null && typeof args === "object") {
+				this._toolOrigins.set(args, { parentToolCallId, modelRunSignal });
 			}
+			return decision;
 		} catch (err) {
 			if (err instanceof Error) throw err;
 			throw new Error(`Extension failed, blocking execution: ${String(err)}`);
 		}
-		if (
-			(toolCall.name === "bash_job" || (toolCall.name === "bash" && input.background === true)) &&
-			!beforeResult?.block &&
-			runSignal &&
-			this.runSignal === runSignal &&
-			(!parentToolCallId ||
-				assistantMessage.content.some(
-					(part) =>
-						part.type === "toolCall" &&
-						(parentToolCallId === part.id || parentToolCallId.startsWith(`${part.id}/`)),
-				))
-		) {
-			if (toolCall.name === "bash_job") {
-				this.bashJobs.authorizeCollection(input, { callId: toolCall.id, runSignal });
-				return beforeResult;
-			}
-			const identity = {
-				toolName: "bash",
-				toolCallId: toolCall.id,
-				input: { ...input },
-				...(parentToolCallId ? { parentToolCallId } : {}),
-			};
-			this.bashJobs.authorize(input, {
-				callId: toolCall.id,
-				runSignal,
-				// Parallel sibling hooks may change the loadout after preflight but before Bash executes.
-				mayStart: () => {
-					const active = new Set(this.getActiveToolNames());
-					return (
-						this.runSignal === runSignal &&
-						!this._inputClosed &&
-						this._extensionRunner === runner &&
-						this._isStockTool("bash") &&
-						this._hasBashJobCollector(active) &&
-						(!this._hiddenDeclarations.has("bash_job") ||
-							(active.has("codemode") && !this._hiddenDeclarations.has("codemode")))
-					);
-				},
-				guard: async (result) => {
-					runner.assertActive();
-					const patch = await this._processToolResult(
-						runner,
-						identity,
-						result,
-						result.isError === true,
-						"guarded",
-					);
-					runner.assertActive();
-					if (!patch) return result;
-					// Use the hook's whole result. In particular, never put back omitted structured content or details.
-					return {
-						content: patch.content ?? result.content,
-						details: patch.details,
-						structuredContent: patch.structuredContent,
-						isError: patch.isError,
-						usage: patch.usage,
-					};
-				},
-			});
-		}
-		return beforeResult;
-	}
-
-	private _isStockTool(name: "bash" | "bash_job"): boolean {
-		const definition = this._baseToolDefinitions.get(name);
-		return (
-			!this._baseToolsOverride &&
-			definition !== undefined &&
-			this._toolDefinitions.get(name)?.definition === definition
-		);
 	}
 
 	/** `tool_result` handlers and image normalization. `parentToolCallId` is set for calls another tool made. */
@@ -987,46 +920,46 @@ export class AgentSession {
 		{ toolCall, args, result, isError }: AfterToolCallContext,
 		parentToolCallId?: string,
 	): Promise<AfterToolCallResult | undefined> {
-		const receipt = this.bashJobs.takeToolReceipt(toolCall.id, result);
-		// The receipt is metadata. Only the detached run's own result goes through its Bash hook.
-		if (receipt?.kind === "launch") return undefined;
-		const guarded = await this._processToolResult(
+		const prepared = this._preparedToolResults.get(result);
+		if (prepared?.id === toolCall.id) {
+			if (prepared.onDelivered && parentToolCallId === undefined) {
+				this._preparedToolResults.delete(result);
+				this._pendingToolDeliveries.set(toolCall.id, {
+					content: result.content,
+					onDelivered: prepared.onDelivered,
+				});
+			}
+			return undefined;
+		}
+		return this._processToolResult(
 			this._extensionRunner,
 			{
+				type: "tool_result",
 				toolName: toolCall.name,
 				toolCallId: toolCall.id,
-				...(parentToolCallId ? { parentToolCallId } : {}),
+				parentToolCallId,
 				input: args as Record<string, unknown>,
 			},
 			result,
 			isError,
-			receipt?.kind === "collection" ? "guarded" : "ordinary",
+			"ordinary",
 		);
-		if (receipt?.kind === "collection" && receipt.terminal) {
-			this.bashJobs.finalizeCollection(
-				toolCall.id,
-				parentToolCallId === undefined ? "transcript" : "nested",
-				receipt.terminal,
-			);
-		}
-		return guarded;
 	}
 
 	private async _processToolResult(
 		runner: ExtensionRunner,
-		identity: { toolName: string; toolCallId: string; parentToolCallId?: string; input: Record<string, unknown> },
+		identity: Pick<ToolResultEvent, "type" | "toolName" | "toolCallId" | "parentToolCallId" | "input">,
 		result: AgentToolResult<unknown>,
 		isError: boolean,
-		mode: "guarded" | "ordinary",
+		mode: "ordinary" | "guarded",
 	): Promise<AfterToolCallResult | undefined> {
 		const hookResult = runner.hasHandlers("tool_result")
 			? await runner.emitToolResult(
 					{
-						type: "tool_result",
 						...identity,
 						content: result.content,
 						details: result.details,
-						...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
+						structuredContent: result.structuredContent,
 						isError,
 						usage: result.usage,
 					},
@@ -1049,11 +982,62 @@ export class AgentSession {
 		// The hook result already dropped structured content that replaced content no longer matches.
 		return {
 			content: normalizedContent,
-			details: hookResult ? hookResult.details : result.details,
+			details: mode === "guarded" && !hookResult ? result.details : hookResult?.details,
 			structuredContent: hookResult ? hookResult.structuredContent : result.structuredContent,
 			isError: hookResult?.isError ?? isError,
-			usage: hookResult ? hookResult.usage : result.usage,
+			usage: mode === "guarded" && !hookResult ? result.usage : hookResult?.usage,
 		};
+	}
+
+	private _createToolContext(
+		runner: ExtensionRunner,
+		toolName: string,
+		id: string,
+		signal: AbortSignal | undefined,
+		input: unknown,
+	): ExtensionToolContext {
+		const origin = input !== null && typeof input === "object" ? this._toolOrigins.get(input) : undefined;
+		const modelRunSignal = origin?.modelRunSignal;
+		return runner.createToolContext(id, signal, {
+			modelRunSignal,
+			guardResult: async (result) => {
+				runner.assertActive();
+				const patch = await this._processToolResult(
+					runner,
+					{
+						type: "tool_result",
+						toolName,
+						toolCallId: id,
+						parentToolCallId: origin?.parentToolCallId,
+						input: input as Record<string, unknown>,
+					},
+					result,
+					result.isError === true,
+					"guarded",
+				);
+				runner.assertActive();
+				if (!patch) return result;
+				return { ...result, ...patch, content: patch.content ?? result.content };
+			},
+			preparedResult: (result, onDelivered) => {
+				runner.assertActive();
+				const prepared = { ...result };
+				this._preparedToolResults.set(prepared, { id, onDelivered: modelRunSignal ? onDelivered : undefined });
+				return prepared;
+			},
+		});
+	}
+
+	private _notifyToolDelivery(onDelivered: (() => void) | undefined): void {
+		try {
+			onDelivered?.();
+		} catch (error) {
+			this._extensionRunner.emitError({
+				extensionPath: "<runtime>",
+				event: "tool_result",
+				error: `Tool result delivery callback failed: ${String(error)}`,
+			});
+		}
 	}
 
 	/**
@@ -1095,7 +1079,13 @@ export class AgentSession {
 			},
 		});
 		const outcome = await this._nestedToolCalls.execute(parentToolCallId, name, args, options, modelRunSignal);
-		this.bashJobs.acknowledgeCollection(outcome.toolCall.id, "nested");
+		const prepared = this._preparedToolResults.get(outcome.result);
+		if (prepared?.id === outcome.toolCall.id) {
+			this._preparedToolResults.delete(outcome.result);
+			if (this.runSignal === modelRunSignal && !options.signal?.aborted && !modelRunSignal?.aborted) {
+				this._notifyToolDelivery(prepared.onDelivered);
+			}
+		}
 		return outcome;
 	}
 
@@ -1147,7 +1137,20 @@ export class AgentSession {
 			let { previous, context, projection } = await prepare();
 			const model = previous?.model ?? this.agent.state.model;
 			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
-			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
+			const requestMessages = () => {
+				const previousMessages = previous?.messages;
+				const runner = this._extensionRunner;
+				if (
+					signal?.aborted ||
+					this._agentRunAbortRequested ||
+					this._inputClosed ||
+					!runner.hasHandlers("request_messages")
+				)
+					return previousMessages;
+				const messages = runner.pullRequestMessages();
+				return previousMessages?.length ? [...previousMessages, ...messages] : messages;
+			};
+			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel, messages: requestMessages() };
 
 			// The selection stays in agent state; only this request uses the routed model. A routing
 			// failure rejects, which ends the run with an error response. Only messages the user wrote
@@ -1175,7 +1178,13 @@ export class AgentSession {
 				await this._runAutoCompaction("threshold", false);
 				({ previous, context } = await prepare());
 			}
-			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
+			return {
+				...previous,
+				context,
+				model: route.model,
+				thinkingLevel: route.thinkingLevel,
+				messages: requestMessages(),
+			};
 		};
 	}
 
@@ -1252,13 +1261,8 @@ export class AgentSession {
 		return directToolExecutionReservations.dispatch(options.executionKey, options.toolCallId, async () => {
 			assertAuthority();
 			const tool = this._toolRegistry.get(call.tool);
-			const definition = this._toolDefinitions.get(call.tool)?.definition;
-			if (!tool || !definition) return errorResult(`Tool ${call.tool} not found`);
-			if (call.tool === "bash" && this._isStockTool("bash") && call.arguments.background === true) {
-				return errorResult(
-					"Background Bash cannot start from direct tool dispatch. Omit background to run in the foreground.",
-				);
-			}
+			if (!tool) return errorResult(`Tool ${call.tool} not found`);
+
 			let args: Record<string, unknown>;
 			try {
 				args = (tool.prepareArguments ? tool.prepareArguments(call.arguments) : call.arguments) as Record<
@@ -1305,41 +1309,32 @@ export class AgentSession {
 			let result: AgentToolResult<unknown>;
 			let isError = false;
 			try {
-				// Host dispatch creates a tool context without model-run authority, even when the
-				// caller happens to run during an active model turn or dispatches Codemode.
-				const context = runner.createToolContext(options.toolCallId, options.signal);
-				result = await definition.execute(
-					options.toolCallId,
-					args,
-					options.signal,
-					(partialResult) => {
-						if (!acceptingUpdates) return;
-						try {
-							assertAuthority();
-						} catch {
-							acceptingUpdates = false;
-							return;
-						}
-						const updateEvent = runner
-							.emit({
-								type: "tool_execution_update",
-								toolCallId: options.toolCallId,
-								toolName: call.tool,
-								args,
-								partialResult,
-							})
-							.catch((error: unknown) => {
-								runner.emitError({
-									extensionPath: "<direct-tool-dispatch>",
-									event: "tool_execution_update",
-									error: error instanceof Error ? error.message : String(error),
-								});
-							})
-							.finally(() => pendingUpdateEvents.delete(updateEvent));
-						pendingUpdateEvents.add(updateEvent);
-					},
-					context,
-				);
+				result = await tool.execute(options.toolCallId, args, options.signal, (partialResult) => {
+					if (!acceptingUpdates) return;
+					try {
+						assertAuthority();
+					} catch {
+						acceptingUpdates = false;
+						return;
+					}
+					const updateEvent = runner
+						.emit({
+							type: "tool_execution_update",
+							toolCallId: options.toolCallId,
+							toolName: call.tool,
+							args,
+							partialResult,
+						})
+						.catch((error: unknown) => {
+							runner.emitError({
+								extensionPath: "<direct-tool-dispatch>",
+								event: "tool_execution_update",
+								error: error instanceof Error ? error.message : String(error),
+							});
+						})
+						.finally(() => pendingUpdateEvents.delete(updateEvent));
+					pendingUpdateEvents.add(updateEvent);
+				});
 			} catch (error) {
 				result = errorResult(error instanceof Error ? error.message : String(error)).result;
 				isError = true;
@@ -1349,54 +1344,37 @@ export class AgentSession {
 			await Promise.allSettled([...pendingUpdateEvents]);
 			assertAuthority();
 
-			if (this.bashJobs.takeToolReceipt(options.toolCallId, result)?.kind === "collection") {
+			if (this._preparedToolResults.get(result)?.id === options.toolCallId) {
 				isError = result.isError === true;
-				try {
-					const patch = await this._processToolResult(
-						runner,
-						{ toolName: call.tool, toolCallId: options.toolCallId, input: args },
-						result,
-						isError,
-						"guarded",
-					);
-					if (patch) {
-						isError = patch.isError ?? isError;
-						result = { ...result, ...patch, content: patch.content ?? result.content, isError };
-					}
-				} catch {
-					({ result, isError } = errorResult("The Bash job result could not be guarded and was withheld."));
+			} else if (runner.hasHandlers("tool_result")) {
+				const hookResult = await runner.emitToolResult({
+					type: "tool_result",
+					toolName: call.tool,
+					toolCallId: options.toolCallId,
+					input: args,
+					content: result.content,
+					details: result.details,
+					isError,
+					usage: result.usage,
+				});
+				assertAuthority();
+				if (hookResult) {
+					result = {
+						...result,
+						content: hookResult.content ?? result.content,
+						details: hookResult.details ?? result.details,
+						usage: hookResult.usage ?? result.usage,
+					};
+					isError = hookResult.isError ?? isError;
 				}
-			} else {
-				if (runner.hasHandlers("tool_result")) {
-					const hookResult = await runner.emitToolResult({
-						type: "tool_result",
-						toolName: call.tool,
-						toolCallId: options.toolCallId,
-						input: args,
-						content: result.content,
-						details: result.details,
-						isError,
-						usage: result.usage,
-					});
-					assertAuthority();
-					if (hookResult) {
-						result = {
-							...result,
-							content: hookResult.content ?? result.content,
-							details: hookResult.details ?? result.details,
-							usage: hookResult.usage ?? result.usage,
-						};
-						isError = hookResult.isError ?? isError;
-					}
-				}
-
-				result = {
-					...result,
-					content: await normalizeToolResultImages(result.content ?? [], {
-						autoResizeImages: this.settingsManager.getImageAutoResize(),
-					}),
-				};
 			}
+
+			result = {
+				...result,
+				content: await normalizeToolResultImages(result.content ?? [], {
+					autoResizeImages: this.settingsManager.getImageAutoResize(),
+				}),
+			};
 			assertAuthority();
 			await runner.emit({
 				type: "tool_execution_end",
@@ -1967,7 +1945,12 @@ export class AgentSession {
 	}
 
 	private _canResolveIdleWait(): boolean {
-		return this.isIdle && !this.isInputPending && this._settledActionDrainDepth === 0 && !this._bashWakeAuth;
+		return (
+			this.isIdle &&
+			!this.isInputPending &&
+			this._settledActionDrainDepth === 0 &&
+			this._pendingIdleAdmissions.size === 0
+		);
 	}
 
 	private _resolveIdleWaitIfIdle(): void {
@@ -1981,13 +1964,12 @@ export class AgentSession {
 	}
 
 	private async _emitAgentSettled(): Promise<void> {
-		let aborted = false;
 		this._cacheWarmer?.onAgentSettled();
 		this._isAgentRunActive = false;
 		try {
 			this._isEmittingAgentSettled = true;
 			try {
-				aborted = this._agentRunAbortRequested;
+				const aborted = this._agentRunAbortRequested;
 				await this._extensionRunner.emit({
 					type: "agent_settled",
 					aborted,
@@ -1995,7 +1977,6 @@ export class AgentSession {
 				});
 				this._emit({ type: "agent_settled", aborted: this._agentRunAbortRequested });
 			} finally {
-				aborted = this._agentRunAbortRequested;
 				this._isEmittingAgentSettled = false;
 				this._agentRunAbortController = undefined;
 			}
@@ -2008,7 +1989,6 @@ export class AgentSession {
 				this._settledActionDrainDepth--;
 			}
 		} finally {
-			if (!aborted && this._lastActivityOutcome !== "aborted") this._scheduleBashJobWake();
 			this._resolveIdleWaitIfIdle();
 		}
 	}
@@ -2018,7 +1998,7 @@ export class AgentSession {
 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
 		// here. agent_start is awaited before the first request.
 		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
-		if (event.type === "agent_end") this.bashJobs.clearFinalizedCollections();
+		if (event.type === "agent_end") this._pendingToolDeliveries.clear();
 		// Record the calls a tool made through ctx.executeTool() and their usage on its result message.
 		if (this._nestedToolCalls) {
 			if (event.type === "message_start" && event.message.role === "toolResult") {
@@ -2096,8 +2076,14 @@ export class AgentSession {
 			}
 			if (entryId) {
 				this._entryIdsByMessage.set(event.message, entryId);
-				if (event.message.role === "toolResult")
-					this.bashJobs.acknowledgeCollection(event.message.toolCallId, "transcript");
+				if (event.message.role === "toolResult") {
+					const { toolCallId, content } = event.message;
+					const delivered = this._pendingToolDeliveries.get(toolCallId);
+					this._pendingToolDeliveries.delete(toolCallId);
+					if (delivered?.content === content) this._notifyToolDelivery(delivered.onDelivered);
+				} else if (event.message.role === "custom") {
+					this._notifyToolDelivery(this._extensionRunner.takeRequestMessageReceipt(event.message));
+				}
 			}
 			if (capturesTransitionSource && entryId && event.message.role === "toolResult") {
 				transition.sourceBoundary = { leafId: entryId, result: event.message };
@@ -2347,8 +2333,7 @@ export class AgentSession {
 	 */
 	dispose(): void {
 		this._inputClosed = true;
-		this.bashJobs.dispose();
-		this._cancelBashWakeAuth();
+		this._pendingToolDeliveries.clear();
 		this.cancelScheduledFailedTurnRecovery();
 		this._deferredCustomSubmissions.length = 0;
 		this._cancelInputAdmission("Input cancelled by session disposal");
@@ -2499,6 +2484,7 @@ export class AgentSession {
 	 * Get all configured tools with name, description, parameter and output schemas, prompt guidelines, and source metadata.
 	 */
 	getAllTools(): ToolInfo[] {
+		const active = new Set(this.getActiveToolNames());
 		return Array.from(this._toolDefinitions.values()).map(({ definition, sourceInfo }) => ({
 			name: definition.name,
 			description: definition.description,
@@ -2506,6 +2492,7 @@ export class AgentSession {
 			outputSchema: definition.outputSchema,
 			promptGuidelines: definition.promptGuidelines,
 			exposure: this._getToolExposure(definition.name),
+			declared: active.has(definition.name) && !this._hiddenDeclarations.has(definition.name),
 			...(definition.namespace ? { namespace: definition.namespace } : {}),
 			...(definition.annotations ? { annotations: { ...definition.annotations } } : {}),
 			...(definition.reachesTools ? { reachesTools: definition.reachesTools } : {}),
@@ -2572,20 +2559,10 @@ export class AgentSession {
 	 * `codemode` or `deferred` tool.
 	 */
 	private _getCallableTools(active: ReadonlySet<string> = new Set(this.getActiveToolNames())): AgentTool[] {
-		const tools = [...this._toolRegistry.values()].filter((tool) => {
+		return [...this._toolRegistry.values()].filter((tool) => {
 			const exposure = this._getToolExposure(tool.name);
 			return exposure === "codemode" || exposure === "deferred" || (exposure === "direct" && active.has(tool.name));
 		});
-		return this._projectBashForLoadout(tools, active);
-	}
-
-	private _hasBashJobCollector(active: ReadonlySet<string>): boolean {
-		return active.has("bash_job") && this._isStockTool("bash_job");
-	}
-
-	private _projectBashForLoadout(tools: AgentTool[], active: ReadonlySet<string>): AgentTool[] {
-		if (!this._isStockTool("bash") || this._hasBashJobCollector(active)) return tools;
-		return tools.map((tool) => (tool.name === "bash" ? foregroundBashDeclaration(tool) : tool));
 	}
 
 	/**
@@ -2600,12 +2577,10 @@ export class AgentSession {
 	private _applyToolLoadout(toolNames: string[]): AgentTool[] {
 		const requested = new Set(toolNames);
 		const kept = this.getActiveToolNames().filter((name) => requested.has(name));
-		const available = [...new Set([...kept, ...requested])].flatMap((name) => {
+		const tools = [...new Set([...kept, ...requested])].flatMap((name) => {
 			const tool = this._toolRegistry.get(name);
 			return tool && this._getToolExposure(name) !== "hidden" && this._isActivatable(name) ? [tool] : [];
 		});
-		const active = new Set(available.map((tool) => tool.name));
-		const tools = this._projectBashForLoadout(available, active);
 		const hooks = tools.flatMap((tool) => {
 			const entry = this._toolDefinitions.get(tool.name);
 			return entry?.definition.prepareLoadout ? [entry] : [];
@@ -2615,7 +2590,7 @@ export class AgentSession {
 		if (hooks.length > 0) {
 			const loadout: ToolLoadout = {
 				declared: tools,
-				callable: this._getCallableTools(active),
+				callable: this._getCallableTools(new Set(tools.map((tool) => tool.name))),
 				registered: [...this._toolRegistry.values()],
 				getExposure: (name) => this._getToolExposure(name),
 				getNamespace: (name) => this._toolDefinitions.get(name)?.definition.namespace,
@@ -2884,6 +2859,7 @@ export class AgentSession {
 	// =========================================================================
 
 	private _beginInputAdmission(text: string, images: ImageContent[] | undefined, source: InputSource): InputAdmission {
+		this._cancelIdleAdmissions();
 		const runner = this._extensionRunner;
 		const onInvalidate = () => this._cancelInputAdmission("Input cancelled by extension runtime invalidation");
 		const admission: InputAdmission = {
@@ -2933,11 +2909,11 @@ export class AgentSession {
 			...outcome,
 		});
 		this._drainDeferredCustomSubmissions();
-		this._scheduleBashJobWake();
 		this._resolveIdleWaitIfIdle();
 	}
 
 	private _cancelInputAdmission(reason: string): void {
+		this._cancelIdleAdmissions();
 		if (this._inputAdmission)
 			this._endInputAdmission(this._inputAdmission, { outcome: "cancelled", errorMessage: reason });
 	}
@@ -2950,22 +2926,23 @@ export class AgentSession {
 	 * execution and settlement. Submitted custom messages report execution failures before idle is released.
 	 */
 	private async _startRun(
-		trigger: BeforeAgentStartTrigger | BashJobWake,
+		trigger: BeforeAgentStartTrigger,
 		options: {
 			admission?: InputAdmission;
 			onStarted?: () => void;
 			reportFailure?: (error: unknown) => void;
+			idleCue?: () => boolean;
 		} = {},
 	): Promise<void> {
-		const { admission, onStarted, reportFailure } = options;
+		const { admission, onStarted, reportFailure, idleCue } = options;
 		this.cancelScheduledFailedTurnRecovery();
 		this._isAgentRunActive = true;
-		this._cancelBashWakeAuth();
+		this._cancelIdleAdmissions();
 		this._agentRunAbortController = new AbortController();
 		let messages: AgentMessage[];
 		try {
 			try {
-				messages = await this._prepareRun(trigger, admission);
+				messages = await this._prepareRun(trigger, admission, idleCue !== undefined);
 				if (admission) this._assertInputAdmission(admission);
 			} finally {
 				// Put held messages before the starting messages, so they cannot split tool calls from results.
@@ -2985,21 +2962,20 @@ export class AgentSession {
 				if (!reportFailure) throw error;
 				reportFailure(error);
 			} finally {
-				const aborted = this._agentRunAbortRequested;
 				this._isAgentRunActive = false;
 				this._agentRunAbortController = undefined;
-				if (!aborted) this._scheduleBashJobWake();
 				this._resolveIdleWaitIfIdle();
 			}
 			return;
 		}
 
 		await this._runAgentLoop(async () => {
-			if (
-				trigger.messageType === "bash-job" &&
-				(this._inputClosed || this._agentRunAbortRequested || !this.bashJobs.hasUnread())
-			)
-				return false;
+			if (idleCue) {
+				if (this._inputClosed || this._agentRunAbortRequested || !idleCue()) return false;
+				// A cue is provisional through before_agent_start. Only its admitted run can drain
+				// ordinary nextTurn messages, after the optional system patch and before hook messages.
+				messages.splice(messages[0]?.role === "system" ? 1 : 0, 0, ...this._pendingNextTurnMessages.splice(0));
+			}
 			await this.agent.prompt(messages);
 			return true;
 		}, reportFailure);
@@ -3048,8 +3024,9 @@ export class AgentSession {
 	 * system patch first when the prompt changed.
 	 */
 	private async _prepareRun(
-		trigger: BeforeAgentStartTrigger | BashJobWake,
+		trigger: BeforeAgentStartTrigger,
 		admission?: InputAdmission,
+		previewOnly = false,
 	): Promise<AgentMessage[]> {
 		// Check if we need to compact before sending (catches aborted responses).
 		// The starting message is sent below, so do not call agent.continue() here.
@@ -3059,9 +3036,7 @@ export class AgentSession {
 		}
 
 		if (admission) this._assertInputAdmission(admission);
-		const result = await this._resolveBeforeAgentStart(
-			trigger.messageType === "bash-job" ? { messageType: "custom", message: trigger.message } : trigger,
-		);
+		const result = await this._resolveBeforeAgentStart(trigger);
 		if (admission) {
 			this._assertInputAdmission(admission, false);
 			// before_agent_start may intentionally select a model; validate that selection too.
@@ -3072,8 +3047,8 @@ export class AgentSession {
 
 		const messages: AgentMessage[] = [];
 		if (trigger.messageType === "custom") {
-			messages.push(trigger.message);
-		} else if (trigger.messageType === "user") {
+			if (!previewOnly) messages.push(trigger.message);
+		} else {
 			// Normalize images after before_agent_start so extension-driven model selection
 			// determines the resize profile used for the request and history.
 			const normalized = await this._normalizePromptImages(trigger.images);
@@ -3087,8 +3062,7 @@ export class AgentSession {
 			});
 		}
 		// Inject any pending "nextTurn" messages as context alongside the starting message
-		messages.push(...this._pendingNextTurnMessages);
-		this._pendingNextTurnMessages = [];
+		if (!previewOnly) messages.push(...this._pendingNextTurnMessages.splice(0));
 		for (const msg of result.messages) {
 			messages.push({
 				role: "custom",
@@ -3292,7 +3266,6 @@ export class AgentSession {
 			const message = this._failedTurnToRecover(plan.failedEntryId);
 			if (!message) return;
 			this._isAgentRunActive = true;
-			this._cancelBashWakeAuth();
 			this._agentRunAbortController = new AbortController();
 			// Exact per-run prompt overrides are intentionally not in the transcript.
 			this._runSystemPromptOptions = runPrompt;
@@ -3803,64 +3776,12 @@ export class AgentSession {
 		throw new Error(formatNoApiKeyFoundMessage(model.provider));
 	}
 
-	private _canWakeForBashJobs(): boolean {
-		return (
-			!this._inputClosed &&
-			this.isIdle &&
-			!this.agent.state.isStreaming &&
-			!this.isInputPending &&
-			!this._isEmittingAgentSettled &&
-			this._settledActionDrainDepth === 0 &&
-			!this._scheduledFailedTurnRecovery &&
-			!this._extensionRunner.signal.aborted &&
-			this.bashJobs.hasWakeCandidate()
-		);
-	}
-
-	private _cancelBashWakeAuth(): void {
-		const auth = this._bashWakeAuth;
-		if (!auth) return;
-		this._bashWakeAuth = undefined;
-		auth.abort();
+	private _cancelIdleAdmissions(): void {
+		if (this._pendingIdleAdmissions.size === 0) return;
+		for (const admission of this._pendingIdleAdmissions) admission.abort();
+		this._pendingIdleAdmissions.clear();
 		this._resolveIdleWaitIfIdle();
 	}
-
-	private _scheduleBashJobWake(): void {
-		if (this._bashWakeAuth || !this._canWakeForBashJobs()) return;
-		const auth = new AbortController();
-		this._bashWakeAuth = auth;
-		const runner = this._extensionRunner;
-		const stillIdle = () =>
-			this._bashWakeAuth === auth && this._extensionRunner === runner && this._canWakeForBashJobs();
-		const reportFailure = (error: unknown) => {
-			runner.emitError({
-				extensionPath: "<runtime>",
-				event: "bash-job-complete",
-				error: error instanceof Error ? error.message : String(error),
-			});
-		};
-		const wake = async () => {
-			try {
-				while (true) {
-					const model = this.model;
-					await this._validateModelAuth(auth.signal);
-					if (!stillIdle()) return;
-					if (this.model === model) break;
-				}
-				// A user prompt can win during authentication and take the same results on its request.
-				this._bashWakeAuth = undefined;
-				const message = this.bashJobs.beginWake();
-				if (message) await this._startRun({ messageType: "bash-job", message }, { reportFailure });
-			} catch (error) {
-				if (stillIdle()) reportFailure(error);
-			} finally {
-				if (this._bashWakeAuth === auth) this._bashWakeAuth = undefined;
-				this._resolveIdleWaitIfIdle();
-			}
-		};
-		void wake();
-	}
-
 	/**
 	 * Acknowledge native custom-message admission without waiting for execution.
 	 * A triggering message is accepted into an in-memory queue during compaction or idle input preparation.
@@ -3868,7 +3789,7 @@ export class AgentSession {
 	 */
 	async submitCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+		options?: SubmitMessageOptions,
 	): Promise<void> {
 		const triggersRun = options?.triggerTurn === true && options.deliverAs !== "nextTurn";
 		const runner = this._extensionRunner;
@@ -3887,22 +3808,51 @@ export class AgentSession {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		};
+		const idleCue = options?.idleCue;
+		const admission = idleCue && new AbortController();
+		const signal = admission ? AbortSignal.any([admission.signal, runner.signal]) : undefined;
+		if (admission) this._pendingIdleAdmissions.add(admission);
+		const ready = () =>
+			!idleCue ||
+			(!signal?.aborted && !this._scheduledFailedTurnRecovery && !this._agentRunAbortRequested && idleCue());
 		const admit = async () => {
-			assertAvailable();
-			while (triggersRun) {
-				if (this._shouldDeferCustomSubmission()) {
-					// This holds the submission until a native queue or a run can admit it.
-					this._deferredCustomSubmissions.push(() => void admit().catch(reportFailure));
-					return;
-				}
-				if (this.isStreaming) break;
-				const model = this.model;
-				await this._validateModelAuth();
-				// Authentication can yield while the session starts a run, switches branch, or closes.
+			let deferred = false;
+			try {
+				if (!ready()) return;
 				assertAvailable();
-				if (!this._shouldDeferCustomSubmission() && this.model === model) break;
+				while (triggersRun) {
+					if (idleCue && this._isEmittingAgentSettled) {
+						deferred = true;
+						this._deferredSettledActions.push(() => admit().catch(reportFailure));
+						return;
+					}
+					if (this._shouldDeferCustomSubmission()) {
+						deferred = true;
+						this._deferredCustomSubmissions.push(() => void admit().catch(reportFailure));
+						return;
+					}
+					if (this.isStreaming) {
+						if (idleCue) return;
+						break;
+					}
+					const model = this.model;
+					await this._validateModelAuth(signal);
+					// Authentication can yield while the session starts a run, compacts, navigates or closes.
+					if (!ready() || (idleCue && this.isStreaming)) return;
+					assertAvailable();
+					if (!this._shouldDeferCustomSubmission() && this.model === model) break;
+				}
+				// The cue's own run supersedes other pending submissions, not its own admission.
+				if (admission) this._pendingIdleAdmissions.delete(admission);
+				void this._routeCustomMessage(message, options, reportFailure)?.catch(reportFailure);
+			} catch (error) {
+				if (!signal?.aborted) throw error;
+			} finally {
+				if (admission && !deferred) {
+					this._pendingIdleAdmissions.delete(admission);
+					this._resolveIdleWaitIfIdle();
+				}
 			}
-			void this._routeCustomMessage(message, options, reportFailure)?.catch(reportFailure);
 		};
 		await admit();
 	}
@@ -3940,7 +3890,7 @@ export class AgentSession {
 	/** Native admission is synchronous; only a newly started execution returns a promise. */
 	private _routeCustomMessage<T>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+		options?: SubmitMessageOptions,
 		reportFailure?: (error: unknown) => void,
 	): Promise<void> | undefined {
 		if (options?.triggerTurn && options.deliverAs !== "nextTurn" && (this.isInputPending || this._inputClosed)) {
@@ -3975,7 +3925,10 @@ export class AgentSession {
 				});
 				return;
 			}
-			return this._startRun({ messageType: "custom", message: appMessage }, { reportFailure });
+			return this._startRun(
+				{ messageType: "custom", message: appMessage },
+				{ reportFailure, idleCue: options.idleCue },
+			);
 		} else if (this.isStreaming) {
 			// Appending now would put the message between an assistant tool call and its
 			// result, which providers that validate message order reject on replay. Defer
@@ -4107,7 +4060,6 @@ export class AgentSession {
 				: "Context transition cancelled by user",
 		);
 		this.agent.abort();
-		this._cancelBashWakeAuth();
 		await this.waitForIdle();
 	}
 
@@ -4629,7 +4581,6 @@ export class AgentSession {
 			admission?.controller.signal.removeEventListener("abort", onCancel);
 			this._clearManualCompactionState();
 			this._drainDeferredCustomSubmissions();
-			this._scheduleBashJobWake();
 		}
 	}
 
@@ -5202,7 +5153,6 @@ export class AgentSession {
 				hasPendingMessages: () => this.pendingMessageCount > 0,
 				shutdown: () => {
 					this._inputClosed = true;
-					this._cancelBashWakeAuth();
 					this._cancelInputAdmission("Input cancelled by extension shutdown");
 					this._extensionShutdownHandler?.();
 				},
@@ -5221,8 +5171,8 @@ export class AgentSession {
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
 				previewSystemPrompt: () => this.previewSystemPrompt(),
-				executeTool: (callerId, name, args, options, runSignal) =>
-					this._executeNestedToolCall(callerId, name, args, options, runSignal),
+				executeTool: (callerId, name, args, options, modelRunSignal) =>
+					this._executeNestedToolCall(callerId, name, args, options, modelRunSignal),
 				getCallableTools: () => this._getCallableTools(),
 			},
 			{
@@ -5266,7 +5216,12 @@ export class AgentSession {
 				definition,
 				sourceInfo: createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }),
 			})),
-		].filter((tool) => this._isAllowedTool(tool.definition.name));
+		].filter(
+			({ definition }) =>
+				this._isAllowedTool(definition.name) &&
+				(!definition.overrideBuiltinOnly ||
+					(!this._baseToolsOverride && this._baseToolDefinitions.has(definition.name))),
+		);
 		const definitionRegistry = new Map<string, ToolDefinitionEntry>(
 			Array.from(this._baseToolDefinitions.entries())
 				.filter(([name]) => this._isAllowedTool(name))
@@ -5303,17 +5258,11 @@ export class AgentSession {
 		);
 		const runner = this._extensionRunner;
 		this._toolRegistry = new Map(
-			[...definitionRegistry].map(([name, { definition }]) => [
+			Array.from(definitionRegistry, ([name, { definition }]) => [
 				name,
-				wrapToolDefinition(definition, (id, signal) => {
-					const nested = this._nestedToolCalls?.getExecution(id);
-					const runSignal = nested
-						? nested.modelRunSignal
-						: signal && signal === this.agent.signal
-							? this.runSignal
-							: undefined;
-					return runner.createToolContext(id, signal, runSignal);
-				}),
+				wrapToolDefinition(definition, (id, signal, input) =>
+					this._createToolContext(runner, name, id, signal, input),
+				),
 			]),
 		);
 
@@ -5354,7 +5303,16 @@ export class AgentSession {
 
 	/** Whether registering the tool activates it, which declares it to the model. */
 	private _isActivatedOnRegistration(name: string): boolean {
-		return this._isDeclarable(name) && this._toolDefinitions.get(name)?.definition.defaultActive !== false;
+		if (!this._isDeclarable(name) || this._toolDefinitions.get(name)?.definition.defaultActive === false)
+			return false;
+		const remove = `-${name}`;
+		const add = `+${name}`;
+		const matches = (entry: string) => entry === remove || entry === add;
+		const configured = this._usesDefaultTools ? this.settingsManager.getSettings().defaultTools : undefined;
+		return (
+			(this._defaultToolModifiers.findLast(matches) ??
+				(Array.isArray(configured) ? configured.findLast(matches) : undefined)) !== remove
+		);
 	}
 
 	private _buildRuntime(options: {
@@ -5372,15 +5330,10 @@ export class AgentSession {
 						createToolDefinitionFromAgentTool(tool),
 					]),
 				)
-			: createAllToolDefinitions(
-					this._cwd,
-					{
-						read: { autoResizeImages },
-						bash: { commandPrefix: shellCommandPrefix, shellPath },
-					},
-					// The collector belongs to stock Bash, including when a host excludes Bash from its registry.
-					this._isAllowedTool("bash") ? this.bashJobs : undefined,
-				);
+			: createAllToolDefinitions(this._cwd, {
+					read: { autoResizeImages },
+					bash: { commandPrefix: shellCommandPrefix, shellPath },
+				});
 
 		this._baseToolDefinitions = new Map(
 			Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition]),
@@ -5408,7 +5361,7 @@ export class AgentSession {
 
 		const defaultActiveToolNames = this._baseToolsOverride
 			? Object.keys(this._baseToolsOverride)
-			: [...DEFAULT_TOOL_NAMES];
+			: ["read", "bash", "edit", "write"];
 		const baseActiveToolNames = options.activeToolNames ?? defaultActiveToolNames;
 		this._refreshToolRegistry({
 			activeToolNames: baseActiveToolNames,
@@ -5424,13 +5377,10 @@ export class AgentSession {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
 
-		const jobsDraining = this.bashJobs.pauseAndDrain();
-		this._cancelBashWakeAuth();
 		this.cancelScheduledFailedTurnRecovery();
 		this._cancelInputAdmission("Input cancelled by extension reload");
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
-		await jobsDraining;
 		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
 		oldRunner.invalidate();
 		const getDefaultTools = () =>
@@ -5456,7 +5406,7 @@ export class AgentSession {
 			flagValues: previousFlagValues,
 			includeAllExtensionTools: true,
 		});
-		this.bashJobs.resume();
+
 		if (this._extensionsBound) {
 			await this._startExtensions({ type: "session_start", reason: "reload" }, options?.beforeSessionStart);
 		}
@@ -5854,9 +5804,7 @@ export class AgentSession {
 				return { cancelled: true, aborted: true };
 			}
 
-			// Results remain available in this session, but jobs from the branch we leave no longer wake it.
-			this.bashJobs.suppressWakes();
-			this._cancelBashWakeAuth();
+			this._cancelIdleAdmissions();
 			// Switch leaf (with or without summary)
 			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			let summaryEntry: BranchSummaryEntry | undefined;
@@ -5883,6 +5831,7 @@ export class AgentSession {
 				this.sessionManager.branch(newLeafId);
 			}
 
+			this._extensionRunner.commitBranchChange();
 			// Attach label to target entry when not summarizing (no summary entry to label)
 			if (label && targetId !== null && !summaryText) {
 				this.sessionManager.appendLabelChange(targetId, label);
@@ -5908,7 +5857,6 @@ export class AgentSession {
 			if (this._branchSummaryAbortController === abortController) {
 				this._branchSummaryAbortController = undefined;
 			}
-			this._scheduleBashJobWake();
 			this._resolveIdleWaitIfIdle();
 		}
 	}

@@ -21,7 +21,11 @@ export type TypeBoxAgentTool<TParams extends TSchema = TSchema, TDetails = any> 
 };
 
 /** Creates the context for one tool call. */
-export type ToolContextFactory = (toolCallId: string, signal: AbortSignal | undefined) => ExtensionToolContext;
+export type ToolContextFactory = (
+	toolCallId: string,
+	signal: AbortSignal | undefined,
+	params: unknown,
+) => ExtensionToolContext;
 
 /** Wrap a ToolDefinition into an AgentTool for the core runtime. */
 export function wrapToolDefinition<TDetails = unknown>(
@@ -43,7 +47,7 @@ export function wrapToolDefinition<TDetails = unknown>(
 				params,
 				signal,
 				onUpdate,
-				ctx ?? (ctxFactory?.(toolCallId, signal) as ExtensionToolContext),
+				ctx ?? (ctxFactory?.(toolCallId, signal, params) as ExtensionToolContext),
 			),
 	};
 }
