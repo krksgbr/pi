@@ -469,6 +469,166 @@ describe("AgentSession submission acceptance", () => {
 		expect(getAssistantTexts(harness).filter(Boolean)).toEqual(["original reply", "first follow-up reply"]);
 	});
 
+	it("rechecks an acknowledged settlement handoff after compaction started by a settlement handler", async () => {
+		const entered = createDeferred();
+		const release = createDeferred();
+		const compactBeforeWake = vi.fn(() => false);
+		let schedule = false;
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_settled", async (_event, ctx) => {
+						if (!schedule) return;
+						schedule = false;
+						await pi.submitMessage(
+							{ customType: "handoff", content: "continue after compact", display: true },
+							{ triggerTurn: true, compactBeforeWake },
+						);
+						ctx.compact();
+						await entered.promise;
+					});
+					pi.on("session_before_compact", async ({ preparation }) => {
+						entered.resolve();
+						await release.promise;
+						return {
+							compaction: {
+								summary: "earlier discussion",
+								firstKeptEntryId: preparation.firstKeptEntryId,
+								tokensBefore: preparation.tokensBefore,
+							},
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage("first reply"),
+			fauxAssistantMessage("second reply"),
+			fauxAssistantMessage("handoff reply"),
+		]);
+		await harness.session.prompt("first question");
+		schedule = true;
+		const run = harness.session.prompt("second question");
+		try {
+			await run;
+			expect(harness.session.isCompacting).toBe(true);
+			expect(compactBeforeWake).not.toHaveBeenCalled();
+		} finally {
+			release.resolve();
+			await run;
+		}
+		await harness.session.waitForSettled();
+		expect(compactBeforeWake).toHaveBeenCalledTimes(1);
+		const branch = harness.sessionManager.getBranch();
+		const compaction = branch.findIndex((entry) => entry.type === "compaction");
+		expect(compaction).toBeGreaterThan(-1);
+		expect(branch.slice(compaction + 1)).toContainEqual(
+			expect.objectContaining({ type: "custom_message", content: "continue after compact" }),
+		);
+	});
+
+	it("waits through deferred handoff authentication after the first handoff cannot compact", async () => {
+		const compacting = createDeferred();
+		const refuse = createDeferred();
+		const checkingAuth = createDeferred();
+		const authorize = createDeferred();
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", async () => {
+						compacting.resolve();
+						await refuse.promise;
+						return { cancel: true };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage("first reply"),
+			fauxAssistantMessage("second reply"),
+			fauxAssistantMessage("handoff reply"),
+		]);
+		await harness.session.prompt("first question");
+		await harness.session.prompt("second question");
+		const errors: string[] = [];
+		harness.session.extensionRunner.onError(({ error }) => errors.push(error));
+		await harness.session.submitCustomMessage(
+			{ customType: "handoff", content: "refused", display: true },
+			{ triggerTurn: true, compactBeforeWake: () => true },
+		);
+		await compacting.promise;
+		const runtime = harness.session.modelRuntime;
+		const original = runtime.checkAuth.bind(runtime);
+		vi.spyOn(runtime, "hasConfiguredAuth").mockReturnValueOnce(false);
+		vi.spyOn(runtime, "checkAuth").mockImplementationOnce(async (...args) => {
+			checkingAuth.resolve();
+			await authorize.promise;
+			return original(...args);
+		});
+		await harness.session.submitCustomMessage(
+			{ customType: "handoff", content: "deliver", display: true },
+			{ triggerTurn: true },
+		);
+		let settled = false;
+		const done = harness.session.waitForSettled().then(() => {
+			settled = true;
+		});
+		try {
+			refuse.resolve();
+			await checkingAuth.promise;
+			await Promise.resolve();
+			expect(settled).toBe(false);
+			expect(errors).toContain("Compaction cancelled");
+		} finally {
+			authorize.resolve();
+			await done;
+		}
+		const messages = harness.sessionManager
+			.getBranch()
+			.flatMap((entry) => (entry.type === "custom_message" ? [entry.content] : []));
+		expect(messages).toEqual(["deliver"]);
+	});
+
+	it("lets an ordinary compaction failure handler await a retry", async () => {
+		let attempts = 0;
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", ({ preparation }) => {
+						if (++attempts === 1) return { cancel: true };
+						return {
+							compaction: {
+								summary: "alternate summary",
+								firstKeptEntryId: preparation.firstKeptEntryId,
+								tokensBefore: preparation.tokensBefore,
+							},
+						};
+					});
+					pi.on(
+						"session_compact_failed",
+						(_event, ctx) =>
+							new Promise<void>((resolve, reject) => {
+								ctx.compact({ onComplete: () => resolve(), onError: reject });
+							}),
+					);
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("first reply"), fauxAssistantMessage("second reply")]);
+		await harness.session.prompt("first question");
+		await harness.session.prompt("second question");
+		await expect(harness.session.compact()).rejects.toThrow("Compaction cancelled");
+		expect(attempts).toBe(2);
+		expect(harness.sessionManager.getBranch()).toContainEqual(
+			expect.objectContaining({ type: "compaction", summary: "alternate summary" }),
+		);
+	});
 	it.each(["preparing", "finishing"] as const)("releases idle after a persistence failure while %s", async (phase) => {
 		const entered = createDeferred();
 		const release = createDeferred();

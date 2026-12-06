@@ -604,6 +604,7 @@ export class AgentSession {
 	private _isEmittingAgentSettled = false;
 	private readonly _deferredSettledActions: Array<() => Promise<void>> = [];
 	private _settledActionDrainDepth = 0;
+	private _customSubmissionPreflightCount = 0;
 
 	private _resourceLoader: ResourceLoader;
 	private _customTools: ToolDefinition[];
@@ -1949,6 +1950,7 @@ export class AgentSession {
 			this.isIdle &&
 			!this.isInputPending &&
 			this._settledActionDrainDepth === 0 &&
+			this._customSubmissionPreflightCount === 0 &&
 			this._pendingIdleAdmissions.size === 0
 		);
 	}
@@ -2964,6 +2966,7 @@ export class AgentSession {
 			} finally {
 				this._isAgentRunActive = false;
 				this._agentRunAbortController = undefined;
+				if (admission) this._failInputAdmission(admission, error);
 				this._resolveIdleWaitIfIdle();
 			}
 			return;
@@ -3477,11 +3480,7 @@ export class AgentSession {
 				{ admission, onStarted: () => preflightResult?.("started") },
 			);
 		} catch (error) {
-			if (admission)
-				this._endInputAdmission(admission, {
-					outcome: error instanceof InputCancelledError ? "cancelled" : "failed",
-					errorMessage: error instanceof Error ? error.message : String(error),
-				});
+			if (admission) this._failInputAdmission(admission, error);
 			throw error;
 		}
 	}
@@ -3815,20 +3814,25 @@ export class AgentSession {
 		const ready = () =>
 			!idleCue ||
 			(!signal?.aborted && !this._scheduledFailedTurnRecovery && !this._agentRunAbortRequested && idleCue());
-		const admit = async () => {
+		const admit = async (stage: "initial" | "settled" | "dequeued" = "initial") => {
 			let deferred = false;
+			let execution: Promise<void> | undefined;
+			// Only already accepted messages need a join across dequeue and auth. Idle cues
+			// have their own cancellable reservation and must not hold up a replacement run.
+			const joinPreflight = stage === "dequeued" && !idleCue;
+			if (joinPreflight) this._customSubmissionPreflightCount++;
 			try {
 				if (!ready()) return;
 				assertAvailable();
 				while (triggersRun) {
-					if (idleCue && this._isEmittingAgentSettled) {
+					if (this._isEmittingAgentSettled) {
 						deferred = true;
-						this._deferredSettledActions.push(() => admit().catch(reportFailure));
+						this._deferredSettledActions.push(() => admit("settled"));
 						return;
 					}
 					if (this._shouldDeferCustomSubmission()) {
 						deferred = true;
-						this._deferredCustomSubmissions.push(() => void admit().catch(reportFailure));
+						this._deferredCustomSubmissions.push(() => void admit("dequeued"));
 						return;
 					}
 					if (this.isStreaming) {
@@ -3836,23 +3840,26 @@ export class AgentSession {
 						break;
 					}
 					const model = this.model;
-					await this._validateModelAuth(signal);
+					await this._validateModelAuth(signal ?? runner.signal);
 					// Authentication can yield while the session starts a run, compacts, navigates or closes.
 					if (!ready() || (idleCue && this.isStreaming)) return;
 					assertAvailable();
-					if (!this._shouldDeferCustomSubmission() && this.model === model) break;
+					if (!this._isEmittingAgentSettled && !this._shouldDeferCustomSubmission() && this.model === model) break;
 				}
 				// The cue's own run supersedes other pending submissions, not its own admission.
 				if (admission) this._pendingIdleAdmissions.delete(admission);
-				void this._routeCustomMessage(message, options, reportFailure)?.catch(reportFailure);
+				execution = this._routeCustomMessage(message, options, reportFailure)?.catch(reportFailure);
 			} catch (error) {
-				if (!signal?.aborted) throw error;
-			} finally {
-				if (admission && !deferred) {
-					this._pendingIdleAdmissions.delete(admission);
-					this._resolveIdleWaitIfIdle();
+				if (!signal?.aborted) {
+					if (stage === "initial") throw error;
+					reportFailure(error);
 				}
+			} finally {
+				if (admission && !deferred) this._pendingIdleAdmissions.delete(admission);
+				if (joinPreflight) this._customSubmissionPreflightCount--;
+				if (!this._isEmittingAgentSettled) this._resolveIdleWaitIfIdle();
 			}
+			if (stage === "settled" && !idleCue) await execution;
 		};
 		await admit();
 	}
@@ -3925,6 +3932,9 @@ export class AgentSession {
 				});
 				return;
 			}
+			if (options.compactBeforeWake?.(this._extensionRunner.createContext(), appMessage)) {
+				return this._compactAndStartCustomRun(appMessage, reportFailure);
+			}
 			return this._startRun(
 				{ messageType: "custom", message: appMessage },
 				{ reportFailure, idleCue: options.idleCue },
@@ -3939,6 +3949,38 @@ export class AgentSession {
 			this._appendCustomMessage(appMessage);
 		}
 		return undefined;
+	}
+
+	/** Hold the submission and any later arrivals until compaction and run preparation finish. */
+	private async _compactAndStartCustomRun(
+		message: CustomMessage,
+		reportFailure?: (error: unknown) => void,
+	): Promise<void> {
+		const admission = this._beginInputAdmission(
+			typeof message.content === "string" ? message.content : "",
+			undefined,
+			"extension",
+		);
+		try {
+			await this._compact(undefined, admission);
+			this._assertInputAdmission(admission);
+		} catch (error) {
+			try {
+				if (!reportFailure) throw error;
+				reportFailure(error);
+			} finally {
+				this._failInputAdmission(admission, error);
+			}
+			return;
+		}
+		await this._startRun({ messageType: "custom", message }, { admission, reportFailure });
+	}
+
+	private _failInputAdmission(admission: InputAdmission, error: unknown): void {
+		this._endInputAdmission(admission, {
+			outcome: error instanceof InputCancelledError ? "cancelled" : "failed",
+			errorMessage: error instanceof Error ? error.message : String(error),
+		});
 	}
 
 	private _appendCustomMessage(appMessage: CustomMessage): void {
@@ -4380,11 +4422,6 @@ export class AgentSession {
 		);
 	}
 
-	private _clearManualCompactionState(): void {
-		this._compactionAbortController = undefined;
-		this._resolveIdleWaitIfIdle();
-	}
-
 	/**
 	 * Manually compact the session context.
 	 *
@@ -4544,7 +4581,7 @@ export class AgentSession {
 			};
 			if (admission) this._assertInputAdmission(admission);
 			// An owning input admission still holds the queue after compaction_end.
-			this._clearManualCompactionState();
+			this._compactionAbortController = undefined;
 			this._emit({
 				type: "compaction_end",
 				inputAdmissionId: admission?.id,
@@ -4558,7 +4595,9 @@ export class AgentSession {
 			const message = error instanceof Error ? error.message : String(error);
 			const aborted = controller.signal.aborted || cancelledByExtension;
 			const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
-			this._clearManualCompactionState();
+			// Failure handlers may await a replacement compaction. The input admission, if any,
+			// still owns delivery; this attempt must not hold the native compaction controller.
+			if (this._compactionAbortController === controller) this._compactionAbortController = undefined;
 			this._emit({
 				type: "compaction_end",
 				inputAdmissionId: admission?.id,
@@ -4579,8 +4618,9 @@ export class AgentSession {
 			throw error;
 		} finally {
 			admission?.controller.signal.removeEventListener("abort", onCancel);
-			this._clearManualCompactionState();
+			if (this._compactionAbortController === controller) this._compactionAbortController = undefined;
 			this._drainDeferredCustomSubmissions();
+			this._resolveIdleWaitIfIdle();
 		}
 	}
 

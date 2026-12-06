@@ -1001,10 +1001,27 @@ export interface RequestMessage extends CustomMessageInput {
 	onPersisted?: () => void;
 }
 
-/** An idle cue is visible to before_agent_start but never enters history or a provider request. */
 export type SubmitMessageOptions =
-	| { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn"; idleCue?: never }
-	| { triggerTurn: true; deliverAs?: never; idleCue: () => boolean };
+	| {
+			triggerTurn?: boolean;
+			deliverAs?: "steer" | "followUp" | "nextTurn";
+			idleCue?: never;
+			compactBeforeWake?: never;
+	  }
+	| {
+			triggerTurn: true;
+			deliverAs?: "steer" | "followUp";
+			idleCue?: never;
+			/** Check the live session only when the submission would wake it. A true result requires compaction before delivery. */
+			compactBeforeWake: (ctx: ExtensionContext, message: CustomMessageInput) => boolean;
+	  }
+	| {
+			triggerTurn: true;
+			deliverAs?: never;
+			/** Visible to before_agent_start, but never enters history or a provider request. */
+			idleCue: () => boolean;
+			compactBeforeWake?: never;
+	  };
 /** Fired before a provider request is sent. Can replace the payload. */
 export interface BeforeProviderRequestEvent {
 	type: "before_provider_request";

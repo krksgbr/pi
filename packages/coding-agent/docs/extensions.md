@@ -1700,6 +1700,8 @@ await pi.submitMessage({
 
 A triggering message wakes an idle session or queues into an active run. During standalone compaction or while an idle prompt is being prepared, the promise resolves when Pi queues the message in memory, not when those operations finish. Pi then routes the message using the original delivery mode. Waking an idle session still requires a model and valid auth; for a queued message, those checks may happen after acceptance. `nextTurn` and nontriggering delivery keep `sendMessage()` semantics. Rejection reports failure before admission; failures after acceptance arrive through normal session events. Acceptance does not guarantee a reply or persistence across session disposal. `pi.sendMessage()` stays a void API.
 
+For callers that guard expensive idle resumes, `compactBeforeWake(ctx, message)` can be supplied with `triggerTurn: true` and ordinary `steer` or `followUp` delivery. Pi calls it with the live receiving context only if this message would start an idle run, after any admission queue has drained. If it returns true, Pi holds the message and compacts old history before starting the run. The receipt still acknowledges admission, not successful compaction or delivery. Failed or cancelled compaction reports an execution error and does not send the message.
+
 ### pi.sendUserMessage(content, options?)
 
 Send a user message to the agent. Unlike `sendMessage()` which sends custom messages, this sends an actual user message that appears as if typed by the user. It starts or queues a turn unless an `input` handler handles it or, with `expandPromptTemplates: true`, it runs an extension command.
