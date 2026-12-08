@@ -125,6 +125,15 @@ class ShellTimeoutError extends Error {
 	}
 }
 
+function resolveShellLaunch(config: ShellConfig, command: string, env: NodeJS.ProcessEnv) {
+	const transport = config.commandTransport ?? "argv";
+	return {
+		transport,
+		args: transport === "argv" ? [...config.args, command] : config.args,
+		env: transport === "env" ? { ...env, [SHELL_COMMAND_ENV_VAR]: command } : env,
+	};
+}
+
 /** Shared process execution used by the built-in shell tools. */
 export function createLocalShellOperations(shellName: string, resolveShellConfig: () => ShellConfig): BashOperations {
 	return {
@@ -140,20 +149,15 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				throw new Error(`Working directory does not exist: ${cwd}\nCannot execute ${shellName} commands.`);
 			}
 			if (signal?.aborted) throw new Error("aborted");
-			const transport = shellConfig.commandTransport ?? "argv";
-			const commandFromStdin = transport === "stdin";
-			const shellEnv = env ?? getShellEnv();
-			const child = spawn(
-				shellConfig.shell,
-				transport === "argv" ? [...shellConfig.args, command] : shellConfig.args,
-				{
-					cwd,
-					detached: process.platform !== "win32",
-					env: transport === "env" ? { ...shellEnv, [SHELL_COMMAND_ENV_VAR]: command } : shellEnv,
-					stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
-					windowsHide: true,
-				},
-			);
+			const launch = resolveShellLaunch(shellConfig, command, env ?? getShellEnv());
+			const commandFromStdin = launch.transport === "stdin";
+			const child = spawn(shellConfig.shell, launch.args, {
+				cwd,
+				detached: process.platform !== "win32",
+				env: launch.env,
+				stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
+				windowsHide: true,
+			});
 			if (commandFromStdin) {
 				child.stdin?.on("error", () => {});
 				child.stdin?.end(command);
@@ -237,6 +241,10 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 	};
 }
 
+function resolveBashShellConfig(shellPath: string | undefined): ShellConfig {
+	return getShellConfig(shellPath ? normalizePath(shellPath) : shellPath);
+}
+
 /**
  * Create bash operations using pi's built-in local shell execution backend.
  *
@@ -245,7 +253,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
  */
 export function createLocalBashOperations(options?: { shellPath?: string }): BashOperations {
 	const shellPath = options?.shellPath;
-	return createLocalShellOperations("bash", () => getShellConfig(shellPath ? normalizePath(shellPath) : shellPath));
+	return createLocalShellOperations("bash", () => resolveBashShellConfig(shellPath));
 }
 
 export interface BashSpawnContext {
@@ -256,12 +264,17 @@ export interface BashSpawnContext {
 
 export type BashSpawnHook = (context: BashSpawnContext) => BashSpawnContext;
 
+type BashInvocationContext = Pick<ExtensionContext, "cwd" | "sessionManager" | "model" | "thinkingLevel">;
+
 function resolveSpawnContext(
 	command: string,
 	cwd: string,
-	spawnHook: BashSpawnHook | undefined,
-	exposeSessionEnvironment: boolean,
-	ctx: ExtensionContext | undefined,
+	ctx: BashInvocationContext | undefined,
+	{
+		commandPrefix,
+		exposeSessionEnvironment,
+		spawnHook,
+	}: Pick<BashToolOptions, "commandPrefix" | "exposeSessionEnvironment" | "spawnHook">,
 ): BashSpawnContext {
 	const env = { ...getShellEnv() };
 	delete env.PI_SESSION_ID;
@@ -269,7 +282,7 @@ function resolveSpawnContext(
 	delete env.PI_PROVIDER;
 	delete env.PI_MODEL;
 	delete env.PI_REASONING_LEVEL;
-	if (exposeSessionEnvironment && ctx) {
+	if ((exposeSessionEnvironment ?? true) && ctx) {
 		const model = ctx.model;
 		env.PI_SESSION_ID = ctx.sessionManager.getSessionId();
 		const sessionFile = ctx.sessionManager.getSessionFile();
@@ -280,7 +293,11 @@ function resolveSpawnContext(
 		}
 		if (ctx.thinkingLevel) env.PI_REASONING_LEVEL = ctx.thinkingLevel;
 	}
-	const baseContext: BashSpawnContext = { command, cwd, env };
+	const baseContext: BashSpawnContext = {
+		command: commandPrefix ? `${commandPrefix}\n${command}` : command,
+		cwd,
+		env,
+	};
 	return spawnHook ? spawnHook(baseContext) : baseContext;
 }
 
@@ -315,9 +332,11 @@ export interface ShellToolConfig {
 
 function createShellExecutor(cwd: string, config: ShellToolConfig, options?: BashToolOptions) {
 	const ops = options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath });
-	const commandPrefix = options?.commandPrefix;
-	const exposeSessionEnvironment = options?.exposeSessionEnvironment ?? true;
-	const spawnHook = options?.spawnHook;
+	const spawnOptions = {
+		commandPrefix: options?.commandPrefix,
+		exposeSessionEnvironment: options?.exposeSessionEnvironment,
+		spawnHook: options?.spawnHook,
+	};
 	async function runShell(
 		spawnContext: BashSpawnContext,
 		timeout: number | undefined,
@@ -511,13 +530,7 @@ function createShellExecutor(cwd: string, config: ShellToolConfig, options?: Bas
 
 	return ({ command, timeout }: BashToolInput, ctx?: ExtensionContext, preferObservedExit?: true) => {
 		if (preferObservedExit) resolveTimeoutMs(timeout);
-		const spawnContext = resolveSpawnContext(
-			commandPrefix ? `${commandPrefix}\n${command}` : command,
-			ctx?.cwd || cwd,
-			spawnHook,
-			exposeSessionEnvironment,
-			ctx,
-		);
+		const spawnContext = resolveSpawnContext(command, ctx?.cwd || cwd, ctx, spawnOptions);
 		return (signal: AbortSignal | undefined, onUpdate?: AgentToolUpdateCallback<BashToolDetails | undefined>) =>
 			runShell(spawnContext, timeout, signal, onUpdate, preferObservedExit);
 	};
@@ -583,6 +596,33 @@ export function createBashToolDefinition(
 	options?: BashToolOptions,
 ): ToolDefinition<typeof bashSchema, BashToolDetails | undefined, BashRenderState> {
 	return createShellToolDefinition(cwd, bashToolConfig, options);
+}
+
+/**
+ * Prepare the native Bash invocation for a caller that owns a PTY. Pass the returned env as the full
+ * child environment, without merging it with the parent's; it reflects this invocation's session
+ * and any removals by the spawn hook. Shells that require script input on stdin need the pipe backend.
+ */
+export function prepareBashPtyLaunch(
+	command: string,
+	ctx: BashInvocationContext,
+	options: Omit<BashToolOptions, "operations"> = {},
+): { command: readonly [shell: string, ...args: string[]]; cwd: string; env: Record<string, string> } {
+	const spawnContext = resolveSpawnContext(command, ctx.cwd, ctx, options);
+	const shellConfig = resolveBashShellConfig(options.shellPath);
+	const launch = resolveShellLaunch(shellConfig, spawnContext.command, spawnContext.env);
+	if (launch.transport === "stdin") {
+		throw new Error(
+			`Bash shell ${shellConfig.shell} requires the script on stdin. Use pipe mode or configure a different shellPath for PTY mode.`,
+		);
+	}
+	return {
+		command: [shellConfig.shell, ...launch.args],
+		cwd: spawnContext.cwd,
+		env: Object.fromEntries(
+			Object.entries(launch.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
+		),
+	};
 }
 
 /**

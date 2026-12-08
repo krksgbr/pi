@@ -3,7 +3,8 @@ import type * as Fs from "node:fs";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createLocalShellOperations } from "../src/core/tools/bash.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { createLocalShellOperations, prepareBashPtyLaunch } from "../src/core/tools/bash.ts";
 import { getShellConfig, SHELL_COMMAND_ENV_VAR, type ShellConfig } from "../src/utils/shell.ts";
 
 const { accessSyncMock, spawnSyncMock } = vi.hoisted(() => ({
@@ -72,6 +73,27 @@ describe("Windows bash command transport", () => {
 		Object.defineProperty(process, "platform", platformDescriptor);
 
 		expect(getShellConfig("/usr/bin/bash")).toEqual({ shell: "/usr/bin/bash", args: ["-c"] });
+	});
+
+	it("prepares the Windows env launch without appending the script to argv", () => {
+		vi.stubEnv("PI_SESSION_ID", "inherited-parent-session");
+		const cwd = tmpdir();
+		const ctx = { cwd, model: undefined, sessionManager: SessionManager.inMemory(cwd) };
+		const command = "printf START\nprintf DONE";
+		const shellPath = "C:\\Git\\bin\\bash.exe";
+		const launch = prepareBashPtyLaunch(command, ctx, { shellPath, exposeSessionEnvironment: false });
+		expect(launch.command).toEqual([shellPath, ...getShellConfig(shellPath).args]);
+		expect(launch.env[SHELL_COMMAND_ENV_VAR]).toBe(command);
+		expect(launch.env).not.toHaveProperty("PI_SESSION_ID");
+	});
+
+	it("rejects stdin-only launchers rather than sending the script as PTY input", () => {
+		vi.stubEnv("SystemRoot", "C:\\Windows");
+		const cwd = tmpdir();
+		const ctx = { cwd, model: undefined, sessionManager: SessionManager.inMemory(cwd) };
+		expect(() => prepareBashPtyLaunch("echo ok", ctx, { shellPath: "C:\\Windows\\System32\\bash.exe" })).toThrow(
+			/requires the script on stdin.*Use pipe mode/,
+		);
 	});
 
 	const hostBash = hostPlatform === "win32" ? `${process.env.ProgramFiles}\\Git\\bin\\bash.exe` : "/bin/bash";

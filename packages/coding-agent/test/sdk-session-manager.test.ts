@@ -1,10 +1,13 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { getModel } from "@earendil-works/pi-ai/compat";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { getShellConfig, prepareBashPtyLaunch } from "../src/index.ts";
 
 describe("createAgentSession session manager defaults", () => {
 	let tempDir: string;
@@ -20,6 +23,7 @@ describe("createAgentSession session manager defaults", () => {
 	});
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		if (tempDir && existsSync(tempDir)) {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -127,5 +131,49 @@ describe("createAgentSession session manager defaults", () => {
 		]);
 
 		session.dispose();
+	});
+
+	it("prepares Bash for a PTY with the invoking session's environment and shell settings", async () => {
+		vi.stubEnv("PI_SESSION_ID", "inherited-parent-session");
+		vi.stubEnv("PI_PTY_HOOK_REMOVED", "inherited-value");
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+		const model = getModel("anthropic", "claude-sonnet-4-6")!;
+		const { session } = await createAgentSession({ cwd, agentDir, model, thinkingLevel: "high" });
+		try {
+			const ctx = session.extensionRunner.createContext();
+			const shellPath = getShellConfig().shell;
+			const launch = prepareBashPtyLaunch(
+				`printf '%s\\n' "$PI_PTY_PREFIX" "$PI_PTY_HOOK_SESSION_ID" "$PI_SESSION_ID"`,
+				ctx,
+				{
+					shellPath: isAbsolute(shellPath) ? pathToFileURL(shellPath).href : undefined,
+					commandPrefix: "PI_PTY_PREFIX=prefix",
+					spawnHook: ({ command, cwd: invocationCwd, env }) => ({
+						command: command.replace("=prefix", "=prefix-hook"),
+						cwd: join(invocationCwd, ".."),
+						env: { ...env, PI_PTY_HOOK_SESSION_ID: env.PI_SESSION_ID, PI_PTY_HOOK_REMOVED: undefined },
+					}),
+				},
+			);
+			const [shell, ...args] = launch.command;
+			expect(shell).toBe(shellPath);
+			expect(launch.cwd).toBe(tempDir);
+			expect(launch.env).not.toHaveProperty("PI_PTY_HOOK_REMOVED");
+			expect(launch.env).toMatchObject({
+				PI_SESSION_ID: session.sessionId,
+				PI_SESSION_FILE: session.sessionFile,
+				PI_PROVIDER: model.provider,
+				PI_MODEL: model.id,
+				PI_REASONING_LEVEL: session.thinkingLevel,
+			});
+			const pathEntry = Object.entries(launch.env).find(([key]) => key.toLowerCase() === "path");
+			expect(pathEntry?.[1].split(delimiter)).toContain(join(agentDir, "bin"));
+			const result = spawnSync(shell, args, { cwd: launch.cwd, env: launch.env, encoding: "utf8", timeout: 5000 });
+			expect(result.error).toBeUndefined();
+			expect(result.status).toBe(0);
+			expect(result.stdout.trim().split(/\r?\n/)).toEqual(["prefix-hook", session.sessionId, session.sessionId]);
+		} finally {
+			session.dispose();
+		}
 	});
 });
