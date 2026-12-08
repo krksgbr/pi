@@ -43,6 +43,7 @@ export class AssistantMessageComponent extends Container {
 	private isStreaming = false;
 	private messageId?: string;
 	private timestamp?: string;
+	private completedAt?: Date;
 	private thinkingVisibilityOverrides = new Map<number, boolean>();
 	private markdownSlots: MarkdownSlot[] = [];
 	private zoneLines?: { source: readonly string[]; lines: string[] };
@@ -67,6 +68,10 @@ export class AssistantMessageComponent extends Container {
 		this.markdownTransformers = markdownTransformers;
 		this.messageId = messageId;
 		this.timestamp = timestamp;
+		if (timestamp) {
+			const completedAt = new Date(timestamp);
+			if (!Number.isNaN(completedAt.getTime())) this.completedAt = completedAt;
+		}
 
 		// Container for text/thinking content
 		this.contentContainer = new Container();
@@ -130,6 +135,10 @@ export class AssistantMessageComponent extends Container {
 		return this.zoneLines.lines;
 	}
 
+	setCompletedAt(completedAt: Date): void {
+		this.completedAt = completedAt;
+	}
+
 	updateContent(message: AssistantMessage, isStreaming = this.isStreaming): void {
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
@@ -160,7 +169,15 @@ export class AssistantMessageComponent extends Container {
 
 		// Each layout pass visits the blocks in transcript order, so comments and Markdown
 		// suppressed by a transformer cannot claim the speaker row from a later visible block.
-		const speaker = new TruncatedText(theme.bold(theme.fg("text", "Pi")), this.outputPad);
+		const date = this.completedAt;
+		const timestamp =
+			date && !isStreaming
+				? `  ·  ${date.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${date.getHours().toString().padStart(2, "0")}:${date.getMinutes().toString().padStart(2, "0")}`
+				: "";
+		const speaker = new TruncatedText(
+			theme.bold(theme.fg("text", "Pi")) + theme.fg("dim", timestamp),
+			this.outputPad,
+		);
 		let thinkingRunIndex = 0;
 		for (let i = 0; i < message.content.length; i++) {
 			const content = message.content[i];

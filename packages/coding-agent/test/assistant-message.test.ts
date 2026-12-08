@@ -37,6 +37,30 @@ function createAssistantMessage(
 describe("AssistantMessageComponent", () => {
 	afterEach(() => vi.restoreAllMocks());
 
+	test("shows the completion date and time after streaming and when restoring a session", () => {
+		initTheme("dark");
+		const message = createAssistantMessage([{ type: "text", text: "answer" }]);
+		const completedAt = new Date(2026, 5, 12, 14, 32);
+		const live = new AssistantMessageComponent();
+		live.updateContent(message, true);
+		expect(live.render(80).map((line) => stripAnsi(line).trim())).toContain("Pi");
+		live.setCompletedAt(completedAt);
+		live.updateContent(message, false);
+		expect(stripAnsi(live.render(80).join("\n"))).toContain("Pi  ·  Jun 12, 14:32");
+
+		const restored = new AssistantMessageComponent(
+			message,
+			false,
+			undefined,
+			"Thinking...",
+			1,
+			[],
+			undefined,
+			completedAt.toISOString(),
+		);
+		expect(stripAnsi(restored.render(80).join("\n"))).toContain("Pi  ·  Jun 12, 14:32");
+	});
+
 	test("reuses its Markdown across streaming and its end, and renders like a new component after a theme change", () => {
 		initTheme("dark");
 		const highlight = vi.spyOn(syntaxHighlight, "highlight");
