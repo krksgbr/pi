@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { Agent, type AgentEvent, type AgentTool } from "@earendil-works/pi-agent-core";
 import { type AssistantMessage, createAssistantMessageEventStream, getModel } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -61,6 +61,8 @@ describe("AgentSession retry", () => {
 		maxAgentDelayMs?: number;
 		delayAssistantMessageEndMs?: number;
 		failure?: Pick<AssistantMessage, "api" | "errorMessage">;
+		/** Overrides failCount: decide per 1-based model call whether it fails. */
+		shouldFail?: (call: number) => boolean;
 	}) {
 		const failCount = options?.failCount ?? 1;
 		const maxRetries = options?.maxRetries ?? 3;
@@ -76,7 +78,7 @@ describe("AgentSession retry", () => {
 				callCount++;
 				const stream = createAssistantMessageEventStream();
 				queueMicrotask(() => {
-					if (callCount <= failCount) {
+					if (options?.shouldFail ? options.shouldFail(callCount) : callCount <= failCount) {
 						const msg = createAssistantMessage("", {
 							stopReason: "error",
 							errorMessage: "overloaded_error",
@@ -137,6 +139,32 @@ describe("AgentSession retry", () => {
 		expect(created.getCallCount()).toBe(2);
 		expect(events).toEqual(["start:1", "end:success=true"]);
 		expect(created.session.isRetrying).toBe(false);
+	});
+
+	describe("after a long pause in model responses", () => {
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		async function retryAfterPause(pauseMs: number) {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const created = await createSession({ shouldFail: (call) => call === 2 });
+			const compact = vi.fn(async () => {});
+			(created.session as unknown as { _compactRetainingPendingTurn: typeof compact })._compactRetainingPendingTurn = compact;
+			await created.session.prompt("first");
+			vi.setSystemTime(Date.now() + pauseMs);
+			await created.session.prompt("second");
+			expect(created.getCallCount()).toBe(3);
+			return compact;
+		}
+
+		it("compacts before retrying once the prompt cache would be cold", async () => {
+			expect(await retryAfterPause(2 * 60 * 60 * 1_000)).toHaveBeenCalledTimes(1);
+		});
+
+		it("retries without compacting after a short pause", async () => {
+			expect(await retryAfterPause(5 * 60 * 1_000)).not.toHaveBeenCalled();
+		});
 	});
 
 	it("exhausts max retries and emits failure", async () => {

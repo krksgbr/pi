@@ -444,6 +444,25 @@ interface ToolDefinitionEntry {
 	sourceInfo: SourceInfo;
 }
 
+/** Wall-clock pause after which an auto-retry compacts first; provider prompt caches expire well within it. */
+const COLD_CACHE_RETRY_MS = 60 * 60 * 1_000;
+
+/**
+ * Time of the last entry that reached the provider successfully and so warmed its prompt cache.
+ * Failed assistant attempts do not count: an outage produces many of them while the cache cools.
+ */
+export function lastCacheWarmingActivity(entries: readonly SessionEntry[]): number | undefined {
+	let latest: number | undefined;
+	for (const entry of entries) {
+		const warms =
+			(entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "error") ||
+			entry.type === "compaction" ||
+			(entry.type === "usage" && entry.kind === "cache_warm");
+		if (warms) latest = Math.max(latest ?? 0, Date.parse(entry.timestamp));
+	}
+	return latest;
+}
+
 function estimateMessagesTokens(messages: AgentMessage[]): number {
 	let tokens = 0;
 	for (const message of messages) {
@@ -3332,18 +3351,10 @@ export class AgentSession {
 			this._omitRecoveryAttempt(message);
 			if (plan.kind === "handoff" || plan.compact) {
 				const model = this.model;
-				const branch = this.sessionManager.getBranch();
-				const preparation = prepareCompaction(branch, this.settingsManager.getCompactionSettings(model), {
-					retainPendingTurn: true,
-				});
-				if (preparation) {
-					await this._compact(undefined, undefined, {
-						preparation,
-						branch,
-						selectionVersion,
-						avoidProvider: plan.kind === "handoff" ? message.provider : undefined,
-					});
-				}
+				await this._compactRetainingPendingTurn(
+					selectionVersion,
+					plan.kind === "handoff" ? message.provider : undefined,
+				);
 				if (selectionVersion !== this._modelSelectionVersion || this.model !== model) return false;
 			}
 			signal?.throwIfAborted();
@@ -5549,7 +5560,43 @@ export class AgentSession {
 			this._retryAbortController = undefined;
 		}
 
+		if (this._contextTransitionState.state !== "continuing" && !this._agentRunAbortRequested) {
+			await this._compactIfRetryResumesCold();
+		}
 		return true;
+	}
+
+	/**
+	 * A retry that resumes after a long outage or machine sleep would resend the whole context to a
+	 * cold provider cache. Compact first (on the configured compaction model) so the retried request
+	 * is small. A failed compaction leaves the retry as it was; the next attempt checks again.
+	 */
+	private async _compactIfRetryResumesCold(): Promise<void> {
+		const lastWarm = lastCacheWarmingActivity(this.sessionManager.getBranch());
+		if (lastWarm === undefined) return;
+		const pausedMs = Date.now() - lastWarm;
+		if (pausedMs < COLD_CACHE_RETRY_MS) return;
+		this._extensionRunner
+			.getUIContext()
+			.notify(
+				`No model response for ${Math.round(pausedMs / 60_000)} min; the prompt cache is likely cold. Compacting before retrying.`,
+				"warning",
+			);
+		try {
+			await this._compactRetainingPendingTurn(this._modelSelectionVersion);
+		} catch (error) {
+			if (!this._agentRunAbortRequested) this._reportFailedTurnRecoveryError(error);
+		}
+	}
+
+	/** Compact the branch while keeping the in-progress turn verbatim, so the agent can continue it. */
+	private async _compactRetainingPendingTurn(selectionVersion: number, avoidProvider?: string): Promise<void> {
+		const branch = this.sessionManager.getBranch();
+		const preparation = prepareCompaction(branch, this.settingsManager.getCompactionSettings(this.model), {
+			retainPendingTurn: true,
+		});
+		if (!preparation) return;
+		await this._compact(undefined, undefined, { preparation, branch, selectionVersion, avoidProvider });
 	}
 
 	/**
