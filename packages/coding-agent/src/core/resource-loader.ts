@@ -4,6 +4,7 @@ import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from
 import chalk from "chalk";
 import { APP_NAME, CONFIG_DIR_NAME } from "../config.ts";
 import { loadThemeFromPath, type Theme } from "../modes/interactive/theme/theme.ts";
+import { getCompiledExtensions } from "./compiled-extensions.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 
 export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
@@ -326,6 +327,8 @@ export interface DefaultResourceLoaderOptions {
 	additionalThemePaths?: string[];
 	extensionFactories?: InlineExtension[];
 	noExtensions?: boolean;
+	/** Select discovered extensions before their factories run. Applies to disk and compiled extensions. */
+	extensionSelector?: (sourceInfo: SourceInfo) => boolean;
 	/** Built-in extensions not to load, by name (such as `mcp`), even when settings or `-e` enable them. */
 	disabledBuiltinExtensions?: string[];
 	noSkills?: boolean;
@@ -367,6 +370,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private extensionFactories: InlineExtension[];
 	private builtinExtensions: Map<string, BuiltinExtension>;
 	private noExtensions: boolean;
+	private extensionSelector?: (sourceInfo: SourceInfo) => boolean;
 	private disabledBuiltinExtensions: Set<string>;
 	private noSkills: boolean;
 	private noPromptTemplates: boolean;
@@ -435,6 +439,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.additionalPromptTemplatePaths = options.additionalPromptTemplatePaths ?? [];
 		this.additionalThemePaths = options.additionalThemePaths ?? [];
 		this.noExtensions = options.noExtensions ?? false;
+		this.extensionSelector = options.extensionSelector;
 		this.disabledBuiltinExtensions = new Set(options.disabledBuiltinExtensions);
 		this.noSkills = options.noSkills ?? false;
 		this.noPromptTemplates = options.noPromptTemplates ?? false;
@@ -578,9 +583,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 		// reload() preserves SettingsManager.projectTrusted and reloads settings for that trust state.
 		await this.settingsManager.reload();
 		const resolvedPaths = await this.packageManager.resolve();
-		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
-			temporary: true,
-		});
+		const compiled = getCompiledExtensions();
+		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(
+			compiled
+				? this.additionalExtensionPaths.filter((path) => path.startsWith(BUILTIN_PATH_PREFIX))
+				: this.additionalExtensionPaths,
+			{ temporary: true },
+		);
 		const installWarnings = collectPackageInstallWarnings(
 			resolvedPaths.installFailures,
 			cliExtensionPaths.installFailures,
@@ -629,23 +638,48 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const cliEnabledPrompts = getEnabledPaths(cliExtensionPaths.prompts);
 		const cliEnabledThemes = getEnabledPaths(cliExtensionPaths.themes);
 
-		const extensionPaths = (
-			this.noExtensions ? cliEnabledExtensions : this.mergePaths(cliEnabledExtensions, enabledExtensions)
-		).filter(
-			(path) =>
-				!path.startsWith(BUILTIN_PATH_PREFIX) ||
-				!this.disabledBuiltinExtensions.has(path.slice(BUILTIN_PATH_PREFIX.length)),
-		);
+		const discoveredPaths = compiled
+			? [
+					...cliEnabledExtensions,
+					...(this.noExtensions
+						? []
+						: compiled
+								.filter(
+									(entry) => entry.sourceInfo.scope !== "project" || this.settingsManager.isProjectTrusted(),
+								)
+								.map((entry) => entry.sourceInfo.path)),
+					...enabledExtensions.filter((path) => path.startsWith(BUILTIN_PATH_PREFIX)),
+				]
+			: this.noExtensions
+				? cliEnabledExtensions
+				: this.mergePaths(cliEnabledExtensions, enabledExtensions);
+		const extensionPaths = this.mergePaths(discoveredPaths, []).filter((path) => {
+			if (
+				path.startsWith(BUILTIN_PATH_PREFIX) &&
+				(this.disabledBuiltinExtensions.has(path.slice(BUILTIN_PATH_PREFIX.length)) ||
+					(this.noExtensions && !cliEnabledExtensions.includes(path)))
+			)
+				return false;
+			const sourceInfo =
+				compiled?.find((entry) => entry.sourceInfo.path === path)?.sourceInfo ??
+				this.findSourceInfoForPath(path, undefined, metadataByPath) ??
+				this.getDefaultSourceInfoForPath(path);
+			return this.extensionSelector?.(sourceInfo) ?? true;
+		});
 
-		const packageWarnings = collectExtensionPackageWarnings(extensionPaths, metadataByPath);
+		const packageWarnings = compiled ? [] : collectExtensionPackageWarnings(extensionPaths, metadataByPath);
 		const extensionsResult = await this.loadFinalExtensionSet(extensionPaths, preTrustExtensions);
 		mergeExtensionWarnings(extensionsResult, [...installWarnings, ...packageWarnings]);
 		for (const p of this.additionalExtensionPaths) {
-			if (isLocalPath(p)) {
+			if (compiled && !p.startsWith(BUILTIN_PATH_PREFIX)) {
+				extensionsResult.errors.push({
+					path: p,
+					error: `Explicit extension paths are not supported by the compiled runtime: ${p}`,
+				});
+			} else if (isLocalPath(p)) {
 				const resolved = this.resolveResourcePath(p);
-				if (!existsSync(resolved)) {
+				if (!existsSync(resolved))
 					extensionsResult.errors.push({ path: resolved, error: `Extension path does not exist: ${resolved}` });
-				}
 			}
 		}
 		this.extensionsResult = this.extensionsOverride ? this.extensionsOverride(extensionsResult) : extensionsResult;
@@ -734,15 +768,24 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 	private async loadCurrentExtensionSet(options: { includeInlineFactories: boolean }): Promise<LoadExtensionsResult> {
 		const resolvedPaths = await this.packageManager.resolve();
-		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
-			temporary: true,
-		});
+		const compiled = getCompiledExtensions();
+		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(
+			compiled
+				? this.additionalExtensionPaths.filter((path) => path.startsWith(BUILTIN_PATH_PREFIX))
+				: this.additionalExtensionPaths,
+			{ temporary: true },
+		);
 		const enabledExtensions = resolvedPaths.extensions.filter((r) => r.enabled).map((r) => r.path);
 		const cliEnabledExtensions = cliExtensionPaths.extensions.filter((r) => r.enabled).map((r) => r.path);
-		// Built-in extensions wait for the final pass: project settings can disable them, and a loaded
-		// extension cannot be unloaded.
+		// Built-in extensions wait for the final pass: project settings can disable them.
 		const extensionPaths = (
-			this.noExtensions ? cliEnabledExtensions : this.mergePaths(cliEnabledExtensions, enabledExtensions)
+			compiled
+				? this.noExtensions
+					? []
+					: compiled.filter((entry) => entry.sourceInfo.scope !== "project").map((entry) => entry.sourceInfo.path)
+				: this.noExtensions
+					? cliEnabledExtensions
+					: this.mergePaths(cliEnabledExtensions, enabledExtensions)
 		).filter((path) => !path.startsWith(BUILTIN_PATH_PREFIX));
 		const metadataByPath = new Map(
 			[...resolvedPaths.extensions, ...cliExtensionPaths.extensions].map((resource) => [
@@ -750,12 +793,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 				resource.metadata,
 			]),
 		);
-		const packageWarnings = collectExtensionPackageWarnings(extensionPaths, metadataByPath);
+		const selectedPaths = extensionPaths.filter((path) => {
+			const sourceInfo =
+				compiled?.find((entry) => entry.sourceInfo.path === path)?.sourceInfo ??
+				this.findSourceInfoForPath(path, undefined, metadataByPath) ??
+				this.getDefaultSourceInfoForPath(path);
+			return this.extensionSelector?.(sourceInfo) ?? true;
+		});
+		const packageWarnings = compiled ? [] : collectExtensionPackageWarnings(selectedPaths, metadataByPath);
 		const installWarnings = collectPackageInstallWarnings(
 			resolvedPaths.installFailures,
 			cliExtensionPaths.installFailures,
 		);
-		const extensionsResult = await loadExtensionsCached(extensionPaths, this.cwd, this.eventBus);
+		const extensionsResult = await this.loadExtensionPaths(selectedPaths);
+		this.applyExtensionSourceInfo(extensionsResult.extensions, metadataByPath);
 		mergeExtensionWarnings(extensionsResult, [...installWarnings, ...packageWarnings]);
 		if (!options.includeInlineFactories) {
 			return extensionsResult;
@@ -781,12 +832,32 @@ export class DefaultResourceLoader implements ResourceLoader {
 	/** Load extension paths: files from disk and `builtin:<name>` paths from the built-in extensions. */
 	private async loadExtensionPaths(paths: string[], runtime?: ExtensionRuntime): Promise<LoadExtensionsResult> {
 		const isBuiltinPath = (path: string) => path.startsWith(BUILTIN_PATH_PREFIX);
-		const result = await loadExtensionsCached(
-			paths.filter((path) => !isBuiltinPath(path)),
-			this.cwd,
-			this.eventBus,
-			runtime,
-		);
+		const compiled = getCompiledExtensions();
+		const result = compiled
+			? {
+					extensions: [] as Extension[],
+					errors: [] as Array<{ path: string; error: string }>,
+					runtime: runtime ?? createExtensionRuntime(),
+				}
+			: await loadExtensionsCached(
+					paths.filter((path) => !isBuiltinPath(path)),
+					this.cwd,
+					this.eventBus,
+					runtime,
+				);
+		if (compiled) {
+			for (const path of paths.filter((path) => !isBuiltinPath(path))) {
+				const descriptor = compiled.find((entry) => entry.sourceInfo.path === path);
+				if (!descriptor) continue;
+				try {
+					result.extensions.push(
+						await loadExtensionFromFactory(descriptor.factory, this.cwd, this.eventBus, result.runtime, path),
+					);
+				} catch (error) {
+					result.errors.push({ path, error: error instanceof Error ? error.message : String(error) });
+				}
+			}
+		}
 		for (const path of paths.filter(isBuiltinPath)) {
 			const builtin = this.builtinExtensions.get(path.slice(BUILTIN_PATH_PREFIX.length));
 			if (!builtin) {
@@ -980,9 +1051,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 	private applyExtensionSourceInfo(extensions: Extension[], metadataByPath: Map<string, PathMetadata>): void {
 		for (const extension of extensions) {
-			extension.sourceInfo =
-				this.findSourceInfoForPath(extension.path, undefined, metadataByPath) ??
-				this.getDefaultSourceInfoForPath(extension.path);
+			const compiledSource = getCompiledExtensions()?.find(
+				(entry) => entry.sourceInfo.path === extension.path,
+			)?.sourceInfo;
+			extension.sourceInfo = compiledSource
+				? { ...compiledSource }
+				: (this.findSourceInfoForPath(extension.path, undefined, metadataByPath) ??
+					this.getDefaultSourceInfoForPath(extension.path));
 			for (const command of extension.commands.values()) {
 				command.sourceInfo = extension.sourceInfo;
 			}

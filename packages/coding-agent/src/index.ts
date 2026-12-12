@@ -51,6 +51,8 @@ export {
 	serializeConversation,
 	shouldCompact,
 } from "./core/compaction/index.ts";
+// Extension system
+export { type CompiledExtensionDescriptor, installCompiledExtensions } from "./core/compiled-extensions.ts";
 export {
 	type DirectToolCall,
 	type DirectToolDispatchOptions,
@@ -58,7 +60,6 @@ export {
 	DirectToolExecutionReservations,
 } from "./core/direct-tool-execution.ts";
 export { createEventBus, type EventBus, type EventBusController } from "./core/event-bus.ts";
-// Extension system
 export type {
 	AfterProviderResponseEvent,
 	AgentActivityOutcome,
