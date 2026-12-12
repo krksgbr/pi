@@ -6,7 +6,7 @@ Extensions are TypeScript modules that extend Pi's behavior. They can subscribe 
 
 An extension runs inside the Pi process with the same operating-system permissions. It can inspect prompts, tool calls, files, credentials, and session history, so load extensions only from sources you trust.
 
-> **Placement for /reload:** Put extensions in `~/.pi/agent/extensions/` (global) or `.pi/extensions/` (project-local) for auto-discovery. Use `pi -e ./path.ts` only for quick tests. Extensions in auto-discovered locations can be hot-reloaded with `/reload`.
+> **Private native build:** This checkout’s installed executable compiles enabled global extensions at build time. Run `just install` and restart Pi after changing one. Project-local extensions and `-e ./path.ts` are not loaded by that executable. The disk-loading and hot-reload examples below apply to the source-development runtime.
 
 **Key capabilities:**
 - **Custom tools** - Register tools the LLM can call via `pi.registerTool()`
@@ -112,7 +112,7 @@ export default function (pi: ExtensionAPI) {
 }
 ```
 
-Test with `--extension` (or `-e`) flag:
+From the private checkout, run `just build-checkout-pi`, then test a disk extension with `node external/pi/packages/coding-agent/dist/cli.js -e ./my-extension.ts`. On a regular development Pi, use the `--extension` (or `-e`) flag:
 
 ```bash
 pi -e ./my-extension.ts
@@ -208,7 +208,7 @@ export default function (pi: ExtensionAPI) {
 }
 ```
 
-TypeScript works without compilation. The npm-installed Pi bundles all enabled extensions together with esbuild and caches the result, by default under `~/.pi/agent/cache/extension-bundles/` (see [`PI_EXTENSION_BUNDLE_DIR`](environment-variables.md)). Later starts reuse the bundle while its recorded inputs (bundled files, their `package.json` and tsconfig files, and package-manager install state) keep the same modification time and size, and rebuild it otherwise. Reloading extensions with `/reload` rebuilds the bundle, so Node evaluates fresh code. Code that several extensions import statically is bundled once and shared. `import.meta.url`, `import.meta.dirname`, `import.meta.filename`, `__dirname`, `__filename`, `require.resolve`, and `import.meta.resolve` keep referring to your source files, and native addons load from where they are installed. `import()` or `require()` with a computed specifier resolves from the calling source file and loads through jiti, as before bundling; a module loaded that way is evaluated separately from any copy inside the bundle. Indirect uses of `require` (such as `const r = require`) cannot be bundled; Pi then loads all extensions with jiti and shows a warning. Pi also falls back to jiti with a warning when the bundle cannot be built. The Bun binary and source checkouts always use jiti.
+TypeScript works without compilation when extensions are loaded from source using jiti.
 
 If the factory returns a `Promise`, Pi awaits it before continuing startup. That means async initialization completes before `session_start`, before `resources_discover`, and before provider registrations queued via `pi.registerProvider()` are flushed.
 

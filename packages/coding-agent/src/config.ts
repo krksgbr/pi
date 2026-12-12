@@ -354,15 +354,19 @@ function resolveSourceOwnerCommand(invocation: SourceOwnerInvocation): SourceOwn
 		};
 	}
 
-	const entrypoint = process.argv[1];
+	const entrypoint = isBunBinary ? process.execPath : process.argv[1];
 	if (!entrypoint) {
 		return { kind: "unavailable", instruction: "The active Pi entrypoint is unavailable." };
 	}
-	const expectedEntrypoints = [
-		join(packageDir, "dist", "bundle", "cli.js"),
-		join(packageDir, "dist", "cli.js"),
-		join(packageDir, "src", "cli.ts"),
-	].flatMap((path) => getPathComparisonCandidates(path));
+	const expectedEntrypoints = (
+		isBunBinary
+			? [join(packageDir, "pi")]
+			: [
+					join(packageDir, "dist", "bundle", "cli.js"),
+					join(packageDir, "dist", "cli.js"),
+					join(packageDir, "src", "cli.ts"),
+				]
+	).flatMap((path) => getPathComparisonCandidates(path));
 	const actualEntrypoints = getPathComparisonCandidates(entrypoint);
 	if (!actualEntrypoints.some((actual) => expectedEntrypoints.includes(actual))) {
 		return {
@@ -371,11 +375,16 @@ function resolveSourceOwnerCommand(invocation: SourceOwnerInvocation): SourceOwn
 		};
 	}
 
+	// The native executable is a Bun binary, not a Node interpreter. Source-owner
+	// scripts are the only paths delegated to Node; resolve it from the caller's PATH.
+	const node = isBunBinary ? readCommandOutput("node", ["-p", "process.execPath"]) : process.execPath;
+	if (!node)
+		return { kind: "unavailable", instruction: "Node.js is required to run the configured source update owner." };
 	return {
 		kind: "ready",
 		command: {
 			kind: "source-owner",
-			...makeSelfUpdateCommandStep(process.execPath, [scriptPath, ...ownerArgs]),
+			...makeSelfUpdateCommandStep(node, [scriptPath, ...ownerArgs]),
 		},
 	};
 }
