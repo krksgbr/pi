@@ -1,4 +1,5 @@
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -961,7 +962,10 @@ function restoreLauncherShebang(packageName: string, shebang: string): void {
 		// change the cached copy too. Write a new file and rename it over the launcher instead.
 		const temporaryPath = `${launcherPath}.tmp.${process.pid}-${Date.now()}`;
 		try {
-			writeFileSync(temporaryPath, `${shebang}${rest}`, { mode: statSync(launcherPath).mode & 0o7777 });
+			const mode = statSync(launcherPath).mode & 0o7777;
+			writeFileSync(temporaryPath, `${shebang}${rest}`, { mode });
+			// Creation applies the process umask; the replacement must keep the original mode.
+			chmodSync(temporaryPath, mode);
 			renameSync(temporaryPath, launcherPath);
 		} finally {
 			rmSync(temporaryPath, { force: true });

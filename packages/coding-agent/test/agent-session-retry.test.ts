@@ -150,7 +150,8 @@ describe("AgentSession retry", () => {
 			vi.useFakeTimers({ toFake: ["Date"] });
 			const created = await createSession({ shouldFail: (call) => call === 2 });
 			const compact = vi.fn(async () => {});
-			(created.session as unknown as { _compactRetainingPendingTurn: typeof compact })._compactRetainingPendingTurn = compact;
+			(created.session as unknown as { _compactRetainingPendingTurn: typeof compact })._compactRetainingPendingTurn =
+				compact;
 			await created.session.prompt("first");
 			vi.setSystemTime(Date.now() + pauseMs);
 			await created.session.prompt("second");
